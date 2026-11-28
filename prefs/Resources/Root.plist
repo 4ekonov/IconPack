@@ -1,0 +1,137 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>ColorOSIcons</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Основное</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Включить твик</string>
+			<key>key</key>
+			<string>enabled</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Тема иконок</string>
+			<key>footerText</key>
+			<string>Авто: тёмные иконки при тёмной теме iOS, светлые при светлой. После смены нажми «Применить».</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>label</key>
+			<string>Тема</string>
+			<key>key</key>
+			<string>style</string>
+			<key>default</key>
+			<string>auto</string>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validTitles</key>
+			<array>
+				<string>Авто (как в системе)</string>
+				<string>Светлая</string>
+				<string>Тёмная</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>auto</string>
+				<string>light</string>
+				<string>dark</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Иконки</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Заменять стоковые иконки</string>
+			<key>key</key>
+			<string>usePack</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Перекрашивать остальные приложения</string>
+			<key>key</key>
+			<string>restyleOthers</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Размер значка внутри плитки (для перекрашенных)</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>key</key>
+			<string>glyphScale</string>
+			<key>default</key>
+			<real>1.0</real>
+			<key>min</key>
+			<real>0.6</real>
+			<key>max</key>
+			<real>1.2</real>
+			<key>showValue</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Применить (респринг)</string>
+			<key>action</key>
+			<string>applyAndRespring</string>
+		</dict>
+	</array>
+</dict>
+</plist>
