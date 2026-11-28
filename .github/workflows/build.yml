@@ -1,0 +1,46 @@
+name: Build tweak
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: brew install ldid dpkg make
+
+      - name: Install Theos
+        run: |
+          git clone --recursive --depth=1 https://github.com/theos/theos.git "$HOME/theos"
+          echo "THEOS=$HOME/theos" >> "$GITHUB_ENV"
+          echo "$(brew --prefix make)/libexec/gnubin" >> "$GITHUB_PATH"
+
+      - name: Install iOS SDK
+        run: |
+          git clone --depth=1 https://github.com/theos/sdks.git /tmp/theos-sdks
+          cp -R /tmp/theos-sdks/iPhoneOS16.5.sdk "$HOME/theos/sdks/"
+
+      - name: Check Preferences framework and headers
+        run: |
+          SDK="$HOME/theos/sdks/iPhoneOS16.5.sdk"
+          ls "$HOME/theos/sdks"
+          ls "$SDK/System/Library/PrivateFrameworks" | grep -i '^Preferences' || echo "Preferences NOT FOUND in SDK"
+          find "$HOME/theos/include" "$HOME/theos/vendor/include" -ipath '*Preferences/PSListController.h' 2>/dev/null | head -3 || true
+
+      - name: Build rootless .deb
+        run: make package FINALPACKAGE=1 messages=yes
+
+      - name: Upload .deb
+        uses: actions/upload-artifact@v4
+        with:
+          name: ColorOSIcons-deb
+          path: packages/*.deb
