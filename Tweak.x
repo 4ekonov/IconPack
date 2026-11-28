@@ -1,4 +1,4 @@
-// ColorOSIcons v0.1.2
+// ColorOSIcons v0.1.3
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -39,6 +39,7 @@ static NSString *const kUserPack = @"/var/mobile/Library/ColorOSIcons/Pack";
 static BOOL gEnabled = YES, gUsePack = YES, gRestyleOthers = YES;
 static NSString *gStyle = @"auto";
 static CGFloat gGlyphScale = 1.0;
+static CGFloat gIconScale = 1.0;
 static NSString *gBundledPack = nil;
 static BOOL gHookInstalled = NO;
 static int gCalls = 0;
@@ -65,6 +66,8 @@ static void loadPrefs(void) {
     gUsePack       = (v = [d objectForKey:@"usePack"])       ? [v boolValue] : YES;
     gRestyleOthers = (v = [d objectForKey:@"restyleOthers"]) ? [v boolValue] : YES;
     gGlyphScale    = (v = [d objectForKey:@"glyphScale"])    ? [v doubleValue] : 1.0;
+    gIconScale     = (v = [d objectForKey:@"iconScale"])    ? [v doubleValue] : 1.0;
+    if (gIconScale < 0.6 || gIconScale > 1.4) gIconScale = 1.0;
     NSString *s = [d stringForKey:@"style"];
     gStyle = s.length ? s : @"auto";
     if (gGlyphScale < 0.5 || gGlyphScale > 1.4) gGlyphScale = 1.0;
@@ -83,9 +86,14 @@ static CGPathRef CreateIconPath(CGSize size, CGFloat hintRadius) {
     return CGPathCreateWithRoundedRect(CGRectMake(0, 0, size.width, size.height), r, r, NULL);
 }
 
+// Never render below the screen's native scale (this was the cause of blurry icons).
+static CGFloat RenderScale(SBIconImageInfo info) {
+    return MAX(info.scale > 0 ? info.scale : 0, [UIScreen mainScreen].scale);
+}
+
 static UIGraphicsImageRenderer *Renderer(SBIconImageInfo info) {
     UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
-    f.scale = info.scale > 0 ? info.scale : [UIScreen mainScreen].scale;
+    f.scale = RenderScale(info);
     f.opaque = NO;
     return [[UIGraphicsImageRenderer alloc] initWithSize:info.size format:f];
 }
@@ -120,70 +128,98 @@ static inline CGFloat Sat(CGFloat r, CGFloat g, CGFloat b) {
 }
 
 // Restyle for apps that are not in the pack. Returns nil if the icon should stay as is.
+// Works at 2x the output resolution and downsamples with high quality (smooth edges),
+// and models a vertical gradient background (many icons are not flat).
 static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
     if (!orig.CGImage) return nil;
-    CGFloat scale = info.scale > 0 ? info.scale : 2.0;
-    size_t W = (size_t)ceil(info.size.width * scale), H = (size_t)ceil(info.size.height * scale);
-    if (W < 16 || H < 16) return nil;
+    CGFloat sc = RenderScale(info);
+    size_t outW = (size_t)ceil(info.size.width * sc), outH = (size_t)ceil(info.size.height * sc);
+    if (outW < 16 || outH < 16) return nil;
+    size_t W = outW * 2, H = outH * 2;
 
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGContextRef bc = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs,
                                             kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
     CGColorSpaceRelease(cs);
     if (!bc) return nil;
+    CGContextSetInterpolationQuality(bc, kCGInterpolationHigh);
     CGContextDrawImage(bc, CGRectMake(0, 0, W, H), orig.CGImage);
     Px *px = (Px *)CGBitmapContextGetData(bc);
     if (!px) { CGContextRelease(bc); return nil; }
 
-    // 1. Estimate the flat background from edge samples (skip transparent / masked-out pixels).
-    size_t in = MAX((size_t)3, W / 40);
-    size_t sxs[12] = { in, in, in, W - 1 - in, W - 1 - in, W - 1 - in, W / 4, W / 2, 3 * W / 4, W / 4, W / 2, 3 * W / 4 };
-    size_t sys[12] = { H / 4, H / 2, 3 * H / 4, H / 4, H / 2, 3 * H / 4, in, in, in, H - 1 - in, H - 1 - in, H - 1 - in };
-    Px smp[12]; int ns = 0;
-    CGFloat ar = 0, ag = 0, ab = 0;
-    for (int i = 0; i < 12; i++) {
-        Px p = px[sys[i] * W + sxs[i]];
-        if (p.a < 250) continue;
-        smp[ns++] = p; ar += p.r; ag += p.g; ab += p.b;
+    // 1. Background model: top color -> bottom color (linear), from edge samples that are opaque.
+    size_t in = MAX((size_t)4, W / 40);
+    size_t xs3[3] = { W / 4, W / 2, 3 * W / 4 }, ys3[3] = { H / 4, H / 2, 3 * H / 4 };
+    Px tp[3], bp[3]; int nt = 0, nb = 0;
+    for (int i = 0; i < 3; i++) {
+        Px p = px[in * W + xs3[i]];            if (p.a >= 250) tp[nt++] = p;
+        Px q = px[(H - 1 - in) * W + xs3[i]];  if (q.a >= 250) bp[nb++] = q;
     }
-    if (ns < 6) { CGContextRelease(bc); return nil; }
-    ar /= ns; ag /= ns; ab /= ns;
+    if (nt < 2 || nb < 2) { CGContextRelease(bc); return nil; }
+    CGFloat tr = 0, tg = 0, tb = 0, br = 0, bg = 0, bb = 0;
+    for (int i = 0; i < nt; i++) { tr += tp[i].r; tg += tp[i].g; tb += tp[i].b; }
+    for (int i = 0; i < nb; i++) { br += bp[i].r; bg += bp[i].g; bb += bp[i].b; }
+    tr /= nt; tg /= nt; tb /= nt; br /= nb; bg /= nb; bb /= nb;
+
     CGFloat maxDev = 0;
-    for (int i = 0; i < ns; i++) {
-        CGFloat dr = smp[i].r - ar, dg = smp[i].g - ag, db = smp[i].b - ab;
+    for (int i = 0; i < nt; i++) {
+        CGFloat dr = tp[i].r - tr, dg = tp[i].g - tg, db = tp[i].b - tb;
         maxDev = MAX(maxDev, sqrt(dr * dr + dg * dg + db * db));
     }
+    for (int i = 0; i < nb; i++) {
+        CGFloat dr = bp[i].r - br, dg = bp[i].g - bg, db = bp[i].b - bb;
+        maxDev = MAX(maxDev, sqrt(dr * dr + dg * dg + db * db));
+    }
+    for (int i = 0; i < 3; i++) {
+        CGFloat t = (CGFloat)ys3[i] / (H - 1);
+        CGFloat er = tr + (br - tr) * t, eg = tg + (bg - tg) * t, eb = tb + (bb - tb) * t;
+        size_t xs2[2] = { in, W - 1 - in };
+        for (int k = 0; k < 2; k++) {
+            Px p = px[ys3[i] * W + xs2[k]];
+            if (p.a < 250) continue;
+            CGFloat dr = p.r - er, dg = p.g - eg, db = p.b - eb;
+            maxDev = MAX(maxDev, sqrt(dr * dr + dg * dg + db * db));
+        }
+    }
+    CGFloat ar = (tr + br) / 2, ag = (tg + bg) / 2, ab = (tb + bb) / 2;
     CGFloat bgLum = Lum(ar, ag, ab), bgSat = Sat(ar, ag, ab);
 
-    // Photo / gradient / art -> keep. Icon already matches the target style -> keep.
+    // Photo / complex art -> keep. Icon already matches the target style -> keep.
     if (maxDev > 34) { CGContextRelease(bc); return nil; }
     if (dark && bgLum < 0.22) { CGContextRelease(bc); return nil; }
     if (!dark && bgLum > 0.88) { CGContextRelease(bc); return nil; }
 
-    BOOL tintWhiteGlyph = (bgSat > 0.30 && bgLum < 0.88);
+    // White-ish glyphs take the background color (blue plane on Telegram, dark glyph on a light tile).
+    BOOL tintWhiteGlyph = (bgSat > 0.30 && bgLum < 0.88) || (!dark && bgLum < 0.5);
 
-    // 2. Key out the background; recolor white glyphs on saturated backgrounds.
-    for (size_t i = 0; i < W * H; i++) {
-        Px p = px[i];
-        if (p.a == 0) continue;
-        CGFloat r = p.r, g = p.g, b = p.b;
-        if (p.a < 255) { r = r * 255.0 / p.a; g = g * 255.0 / p.a; b = b * 255.0 / p.a; }
-        CGFloat dr = r - ar, dg = g - ag, db = b - ab;
-        CGFloat d = sqrt(dr * dr + dg * dg + db * db);
-        CGFloat t = (d - 18.0) / (64.0 - 18.0);
-        t = t < 0 ? 0 : (t > 1 ? 1 : t);
-        CGFloat a = t * t * (3 - 2 * t) * (p.a / 255.0);
-        if (tintWhiteGlyph && Lum(r, g, b) > 0.80 && Sat(r, g, b) < 0.22) { r = ar; g = ag; b = ab; }
-        if (dark && Lum(r, g, b) < 0.25) { r = MIN(255, r + 120); g = MIN(255, g + 120); b = MIN(255, b + 120); }
-        px[i].r = (uint8_t)(r * a); px[i].g = (uint8_t)(g * a); px[i].b = (uint8_t)(b * a); px[i].a = (uint8_t)(a * 255);
+    // 2. Key out the background; recolor white glyphs.
+    for (size_t y = 0; y < H; y++) {
+        CGFloat t = (CGFloat)y / (H - 1);
+        CGFloat er = tr + (br - tr) * t, eg = tg + (bg - tg) * t, eb = tb + (bb - tb) * t;
+        for (size_t x = 0; x < W; x++) {
+            size_t i = y * W + x;
+            Px p = px[i];
+            if (p.a == 0) continue;
+            CGFloat r = p.r, g = p.g, b = p.b;
+            if (p.a < 255) { r = r * 255.0 / p.a; g = g * 255.0 / p.a; b = b * 255.0 / p.a; }
+            CGFloat dr = r - er, dg = g - eg, db = b - eb;
+            CGFloat d = sqrt(dr * dr + dg * dg + db * db);
+            CGFloat k = (d - 18.0) / (64.0 - 18.0);
+            k = k < 0 ? 0 : (k > 1 ? 1 : k);
+            CGFloat a = k * k * (3 - 2 * k) * (p.a / 255.0);
+            if (tintWhiteGlyph && Lum(r, g, b) > 0.80 && Sat(r, g, b) < 0.22) { r = ar; g = ag; b = ab; }
+            if (dark && Lum(r, g, b) < 0.25) { r = MIN(255, r + 120); g = MIN(255, g + 120); b = MIN(255, b + 120); }
+            px[i].r = (uint8_t)(r * a); px[i].g = (uint8_t)(g * a); px[i].b = (uint8_t)(b * a); px[i].a = (uint8_t)(a * 255);
+        }
     }
     CGImageRef glyph = CGBitmapContextCreateImage(bc);
     CGContextRelease(bc);
     if (!glyph) return nil;
 
-    // 3. Compose on a dark / light tile.
+    // 3. Compose on a dark / light tile, downsampling the 2x glyph smoothly.
     UIImage *out = [Renderer(info) imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
         CGContextRef c = ctx.CGContext;
+        CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
         CGPathRef p = CreateIconPath(info.size, info.continuousCornerRadius);
         CGContextSaveGState(c);
         CGContextAddPath(c, p);
@@ -263,11 +299,26 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
 %end
 %end
 
+@interface SBIconImageView : UIView
+@end
+
+// "Icon size": scales the icon artwork only (label and grid stay where they are).
+%group HookImageView
+%hook SBIconImageView
+- (void)layoutSubviews {
+    %orig;
+    CGFloat sc = gEnabled ? gIconScale : 1.0;
+    ((UIView *)self).layer.sublayerTransform =
+        (fabs(sc - 1.0) < 0.01) ? CATransform3DIdentity : CATransform3DMakeScale(sc, sc, 1);
+}
+%end
+%end
+
 #pragma mark - diagnostics
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.1.2 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.1.3 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -315,6 +366,7 @@ static void DumpDiagnostics(void) {
     if ([ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)])   { %init(HookGenerate); }
     if ([ic instancesRespondToSelector:@selector(iconImageWithInfo:)])           { %init(HookIconImage); }
     if ([ic instancesRespondToSelector:@selector(unmaskedIconImageWithInfo:)])   { %init(HookUnmasked); }
+    if (NSClassFromString(@"SBIconImageView")) { %init(HookImageView); }
     NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
