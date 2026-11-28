@@ -1,4 +1,4 @@
-// ColorOSIcons v0.1.3
+// ColorOSIcons v0.1.4
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -81,9 +81,22 @@ static BOOL IsDark(void) {
 
 #pragma mark - drawing helpers
 
+// Apple-style continuous-corner icon shape (superellipse, n = 5) - matches the system mask,
+// a plain rounded rect looked "crooked" at the edges next to it.
 static CGPathRef CreateIconPath(CGSize size, CGFloat hintRadius) {
-    CGFloat r = hintRadius > 0 ? hintRadius : size.width * 0.29;
-    return CGPathCreateWithRoundedRect(CGRectMake(0, 0, size.width, size.height), r, r, NULL);
+    CGMutablePathRef path = CGPathCreateMutable();
+    const int N = 360;
+    const CGFloat n = 5.0;
+    CGFloat a = size.width / 2, b = size.height / 2;
+    for (int i = 0; i <= N; i++) {
+        CGFloat t = 2 * M_PI * i / N;
+        CGFloat c = cos(t), s = sin(t);
+        CGFloat x = a + a * copysign(pow(fabs(c), 2.0 / n), c);
+        CGFloat y = b + b * copysign(pow(fabs(s), 2.0 / n), s);
+        if (i == 0) CGPathMoveToPoint(path, NULL, x, y); else CGPathAddLineToPoint(path, NULL, x, y);
+    }
+    CGPathCloseSubpath(path);
+    return path;
 }
 
 // Never render below the screen's native scale (this was the cause of blurry icons).
@@ -99,7 +112,7 @@ static UIGraphicsImageRenderer *Renderer(SBIconImageInfo info) {
 }
 
 // Icon from the pack, clipped to the icon shape. nil if the pack has no icon for this app.
-static UIImage *PackIcon(NSString *bid, SBIconImageInfo info, BOOL dark) {
+static UIImage *PackIcon(NSString *bid, SBIconImageInfo info, BOOL dark, BOOL clip) {
     NSString *mode = dark ? @"dark" : @"light";
     NSMutableArray *c = [NSMutableArray array];
     [c addObject:[NSString stringWithFormat:@"%@/%@/%@.png", kUserPack, mode, bid]];
@@ -111,10 +124,13 @@ static UIImage *PackIcon(NSString *bid, SBIconImageInfo info, BOOL dark) {
     if (!src) return nil;
 
     return [Renderer(info) imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGPathRef p = CreateIconPath(info.size, info.continuousCornerRadius);
-        CGContextAddPath(ctx.CGContext, p);
-        CGContextClip(ctx.CGContext);
-        CGPathRelease(p);
+        CGContextSetInterpolationQuality(ctx.CGContext, kCGInterpolationHigh);
+        if (clip) {
+            CGPathRef p = CreateIconPath(info.size, info.continuousCornerRadius);
+            CGContextAddPath(ctx.CGContext, p);
+            CGContextClip(ctx.CGContext);
+            CGPathRelease(p);
+        }
         [src drawInRect:CGRectMake(0, 0, info.size.width, info.size.height)];
     }];
 }
@@ -130,7 +146,7 @@ static inline CGFloat Sat(CGFloat r, CGFloat g, CGFloat b) {
 // Restyle for apps that are not in the pack. Returns nil if the icon should stay as is.
 // Works at 2x the output resolution and downsamples with high quality (smooth edges),
 // and models a vertical gradient background (many icons are not flat).
-static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
+static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark, BOOL clip) {
     if (!orig.CGImage) return nil;
     CGFloat sc = RenderScale(info);
     size_t outW = (size_t)ceil(info.size.width * sc), outH = (size_t)ceil(info.size.height * sc);
@@ -222,8 +238,7 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
         CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
         CGPathRef p = CreateIconPath(info.size, info.continuousCornerRadius);
         CGContextSaveGState(c);
-        CGContextAddPath(c, p);
-        CGContextClip(c);
+        if (clip) { CGContextAddPath(c, p); CGContextClip(c); }
         CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
         CGFloat dk[8] = { 0.204, 0.208, 0.231, 1,   0.090, 0.090, 0.106, 1 };
         CGFloat lt[8] = { 1.000, 1.000, 1.000, 1,   0.925, 0.933, 0.949, 1 };
@@ -256,14 +271,15 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
     if (!bid.length && [icon respondsToSelector:@selector(leafIdentifier)]) bid = [icon leafIdentifier];
     if (!bid.length) { Note(tag, @"no bundle id"); return orig; }
     NSString *key = [NSString stringWithFormat:@"%@ %@", tag, bid];
+    BOOL clip = ![tag isEqualToString:@"unmasked"];
     @try {
         BOOL dark = IsDark();
         if (gUsePack) {
-            UIImage *pk = PackIcon(bid, info, dark);
+            UIImage *pk = PackIcon(bid, info, dark, clip);
             if (pk) { Note(key, @"pack"); return pk; }
         }
         if (gRestyleOthers) {
-            UIImage *rs = Restyle(orig, info, dark);
+            UIImage *rs = Restyle(orig, info, dark, clip);
             if (rs) { Note(key, @"restyle"); return rs; }
         }
     } @catch (NSException *e) {
@@ -318,7 +334,7 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.1.3 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.1.4 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -352,6 +368,38 @@ static void DumpDiagnostics(void) {
           encoding:NSUTF8StringEncoding error:nil];
 }
 
+static void DumpProbe(void) {
+    NSArray *names = @[@"SBIcon", @"SBLeafIcon", @"SBApplicationIcon", @"SBFolderIcon", @"SBWidgetIcon", @"SBHWidgetIcon",
+        @"SBIconView", @"SBFolderIconView", @"SBFolderIconImageView", @"SBIconListView", @"SBIconListModel",
+        @"SBIconListGridLayout", @"SBIconListGridLayoutConfiguration", @"SBHIconManager", @"SBIconController",
+        @"SBFolderController", @"SBFolderView", @"SBRootFolderView", @"SBRootFolderController", @"SBHIconGridSizeClass"];
+    NSArray *keys = @[@"gridsize", @"sizeclass", @"supportedgrid", @"editing", @"resiz", @"iconsize",
+        @"foldericon", @"miniicon", @"minicell", @"gridsizeclass", @"layoutforicon", @"spanning", @"columns", @"rows"];
+    NSMutableString *o = [NSMutableString stringWithFormat:@"ColorOSIcons probe, iOS %@\n", [UIDevice currentDevice].systemVersion];
+    for (NSString *n in names) {
+        Class c = NSClassFromString(n);
+        if (!c) { [o appendFormat:@"\n[%@] NOT FOUND\n", n]; continue; }
+        [o appendFormat:@"\n[%@] super=%@\n", n, class_getSuperclass(c)];
+        for (Class k = c; k && k != [NSObject class] && k != [UIView class] && k != [UIResponder class]; k = class_getSuperclass(k)) {
+            unsigned cnt = 0;
+            Method *ms = class_copyMethodList(k, &cnt);
+            for (unsigned i = 0; i < cnt; i++) {
+                NSString *sel = NSStringFromSelector(method_getName(ms[i]));
+                NSString *low = sel.lowercaseString;
+                for (NSString *key in keys) {
+                    if ([low containsString:key]) {
+                        [o appendFormat:@"  %@  %@  %s\n", NSStringFromClass(k), sel, method_getTypeEncoding(ms[i])];
+                        break;
+                    }
+                }
+            }
+            free(ms);
+        }
+    }
+    [[NSFileManager defaultManager] createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [o writeToFile:[kDebugDir stringByAppendingString:@"/debug2.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
 #pragma mark - ctor
 
 %ctor {
@@ -369,6 +417,7 @@ static void DumpDiagnostics(void) {
     if (NSClassFromString(@"SBIconImageView")) { %init(HookImageView); }
     NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpProbe(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
 
     int t1, t2;
