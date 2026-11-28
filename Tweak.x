@@ -1,4 +1,4 @@
-// ColorOSIcons v0.1.0
+// ColorOSIcons v0.1.2
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -26,6 +26,7 @@ typedef struct {
 
 @interface SBApplicationIcon : NSObject
 - (NSString *)applicationBundleID;
+- (NSString *)leafIdentifier;
 @end
 
 @interface SpringBoard : UIApplication
@@ -134,17 +135,22 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
     Px *px = (Px *)CGBitmapContextGetData(bc);
     if (!px) { CGContextRelease(bc); return nil; }
 
-    // 1. Estimate the flat background from edge samples.
+    // 1. Estimate the flat background from edge samples (skip transparent / masked-out pixels).
     size_t in = MAX((size_t)3, W / 40);
-    size_t sx[8] = { in, W / 2, W - 1 - in, in, W - 1 - in, in, W / 2, W - 1 - in };
-    size_t sy[8] = { in, in, in, H / 2, H / 2, H - 1 - in, H - 1 - in, H - 1 - in };
+    size_t sxs[12] = { in, in, in, W - 1 - in, W - 1 - in, W - 1 - in, W / 4, W / 2, 3 * W / 4, W / 4, W / 2, 3 * W / 4 };
+    size_t sys[12] = { H / 4, H / 2, 3 * H / 4, H / 4, H / 2, 3 * H / 4, in, in, in, H - 1 - in, H - 1 - in, H - 1 - in };
+    Px smp[12]; int ns = 0;
     CGFloat ar = 0, ag = 0, ab = 0;
-    for (int i = 0; i < 8; i++) { Px p = px[sy[i] * W + sx[i]]; ar += p.r; ag += p.g; ab += p.b; }
-    ar /= 8; ag /= 8; ab /= 8;
+    for (int i = 0; i < 12; i++) {
+        Px p = px[sys[i] * W + sxs[i]];
+        if (p.a < 250) continue;
+        smp[ns++] = p; ar += p.r; ag += p.g; ab += p.b;
+    }
+    if (ns < 6) { CGContextRelease(bc); return nil; }
+    ar /= ns; ag /= ns; ab /= ns;
     CGFloat maxDev = 0;
-    for (int i = 0; i < 8; i++) {
-        Px p = px[sy[i] * W + sx[i]];
-        CGFloat dr = p.r - ar, dg = p.g - ag, db = p.b - ab;
+    for (int i = 0; i < ns; i++) {
+        CGFloat dr = smp[i].r - ar, dg = smp[i].g - ag, db = smp[i].b - ab;
         maxDev = MAX(maxDev, sqrt(dr * dr + dg * dg + db * db));
     }
     CGFloat bgLum = Lum(ar, ag, ab), bgSat = Sat(ar, ag, ab);
@@ -205,35 +211,55 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
 
 #pragma mark - hook
 
-%group IconHook
-%hook SBApplicationIcon
-
-- (UIImage *)generateIconImageWithInfo:(SBIconImageInfo)info {
-    UIImage *orig = %orig;
+static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSString *tag) {
     gCalls++;
     if (!gEnabled || !orig || info.size.width < 20) return orig;
-    if (![self respondsToSelector:@selector(applicationBundleID)]) return orig;
-    NSString *bid = [self applicationBundleID];
-    if (!bid.length) return orig;
-
+    SBApplicationIcon *icon = selfObj;
+    NSString *bid = nil;
+    if ([icon respondsToSelector:@selector(applicationBundleID)]) bid = [icon applicationBundleID];
+    if (!bid.length && [icon respondsToSelector:@selector(leafIdentifier)]) bid = [icon leafIdentifier];
+    if (!bid.length) { Note(tag, @"no bundle id"); return orig; }
+    NSString *key = [NSString stringWithFormat:@"%@ %@", tag, bid];
     @try {
         BOOL dark = IsDark();
         if (gUsePack) {
             UIImage *pk = PackIcon(bid, info, dark);
-            if (pk) { Note(bid, @"pack"); return pk; }
+            if (pk) { Note(key, @"pack"); return pk; }
         }
         if (gRestyleOthers) {
             UIImage *rs = Restyle(orig, info, dark);
-            if (rs) { Note(bid, @"restyle"); return rs; }
+            if (rs) { Note(key, @"restyle"); return rs; }
         }
     } @catch (NSException *e) {
         NSLog(@"[ColorOSIcons] %@ failed: %@", bid, e);
-        Note(bid, @"exception");
+        Note(key, @"exception");
+        return orig;
     }
-    Note(bid, @"unchanged");
+    Note(key, @"unchanged");
     return orig;
 }
 
+%group HookGenerate
+%hook SBApplicationIcon
+- (UIImage *)generateIconImageWithInfo:(SBIconImageInfo)info {
+    return Process(self, %orig, info, @"generate");
+}
+%end
+%end
+
+%group HookIconImage
+%hook SBApplicationIcon
+- (UIImage *)iconImageWithInfo:(SBIconImageInfo)info {
+    return Process(self, %orig, info, @"iconImage");
+}
+%end
+%end
+
+%group HookUnmasked
+%hook SBApplicationIcon
+- (UIImage *)unmaskedIconImageWithInfo:(SBIconImageInfo)info {
+    return Process(self, %orig, info, @"unmasked");
+}
 %end
 %end
 
@@ -241,7 +267,7 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.1.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.1.2 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -285,8 +311,10 @@ static void DumpDiagnostics(void) {
     loadPrefs();
 
     Class ic = NSClassFromString(@"SBApplicationIcon");
-    gHookInstalled = ic && [ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)];
-    if (gHookInstalled) { %init(IconHook); }
+    gHookInstalled = (ic != nil);
+    if ([ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)])   { %init(HookGenerate); }
+    if ([ic instancesRespondToSelector:@selector(iconImageWithInfo:)])           { %init(HookIconImage); }
+    if ([ic instancesRespondToSelector:@selector(unmaskedIconImageWithInfo:)])   { %init(HookUnmasked); }
     NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
