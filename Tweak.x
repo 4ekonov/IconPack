@@ -16,6 +16,7 @@
 
 #import <UIKit/UIKit.h>
 #import <notify.h>
+#import <objc/runtime.h>
 
 typedef struct {
     CGSize size;
@@ -38,6 +39,17 @@ static BOOL gEnabled = YES, gUsePack = YES, gRestyleOthers = YES;
 static NSString *gStyle = @"auto";
 static CGFloat gGlyphScale = 1.0;
 static NSString *gBundledPack = nil;
+static BOOL gHookInstalled = NO;
+static int gCalls = 0;
+static NSMutableArray<NSString *> *gCallLog = nil;
+static NSString *const kDebugDir = @"/var/mobile/Library/ColorOSIcons";
+
+static void Note(NSString *bid, NSString *what) {
+    @synchronized ([NSObject class]) {
+        if (!gCallLog) gCallLog = [NSMutableArray array];
+        if (gCallLog.count < 40) [gCallLog addObject:[NSString stringWithFormat:@"%@ -> %@", bid, what]];
+    }
+}
 
 static NSString *FirstExisting(NSArray<NSString *> *cands) {
     for (NSString *p in cands)
@@ -193,10 +205,12 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
 
 #pragma mark - hook
 
+%group IconHook
 %hook SBApplicationIcon
 
 - (UIImage *)generateIconImageWithInfo:(SBIconImageInfo)info {
     UIImage *orig = %orig;
+    gCalls++;
     if (!gEnabled || !orig || info.size.width < 20) return orig;
     if (![self respondsToSelector:@selector(applicationBundleID)]) return orig;
     NSString *bid = [self applicationBundleID];
@@ -206,19 +220,60 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
         BOOL dark = IsDark();
         if (gUsePack) {
             UIImage *pk = PackIcon(bid, info, dark);
-            if (pk) return pk;
+            if (pk) { Note(bid, @"pack"); return pk; }
         }
         if (gRestyleOthers) {
             UIImage *rs = Restyle(orig, info, dark);
-            if (rs) return rs;
+            if (rs) { Note(bid, @"restyle"); return rs; }
         }
     } @catch (NSException *e) {
         NSLog(@"[ColorOSIcons] %@ failed: %@", bid, e);
+        Note(bid, @"exception");
     }
+    Note(bid, @"unchanged");
     return orig;
 }
 
 %end
+%end
+
+#pragma mark - diagnostics
+
+static void DumpDiagnostics(void) {
+    NSMutableString *o = [NSMutableString string];
+    [o appendFormat:@"ColorOSIcons 0.1.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+        [UIDevice currentDevice].model];
+    [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
+    NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
+    [o appendFormat:@"probe png exists: %d\n", probe ? [[NSFileManager defaultManager] fileExistsAtPath:probe] : 0];
+    [o appendFormat:@"prefs: enabled=%d usePack=%d restyleOthers=%d style=%@ glyphScale=%.2f\n",
+        gEnabled, gUsePack, gRestyleOthers, gStyle, gGlyphScale];
+    [o appendFormat:@"hook installed: %d, hook calls so far: %d\n", gHookInstalled, gCalls];
+    @synchronized ([NSObject class]) {
+        [o appendFormat:@"first calls:\n%@\n", [gCallLog componentsJoinedByString:@"\n"] ?: @"(none)"];
+    }
+    NSArray *names = @[@"SBIcon", @"SBLeafIcon", @"SBApplicationIcon", @"SBHIconImageCache", @"SBIconImageCache",
+                       @"SBIconImageView", @"SBIconView", @"SBHIconManager"];
+    for (NSString *n in names) {
+        Class c = NSClassFromString(n);
+        if (!c) { [o appendFormat:@"\n[%@] class NOT FOUND\n", n]; continue; }
+        [o appendFormat:@"\n[%@] superclass=%@\n", n, class_getSuperclass(c)];
+        for (Class k = c; k && k != [NSObject class]; k = class_getSuperclass(k)) {
+            unsigned cnt = 0;
+            Method *ms = class_copyMethodList(k, &cnt);
+            for (unsigned i = 0; i < cnt; i++) {
+                NSString *sel = NSStringFromSelector(method_getName(ms[i]));
+                if ([sel rangeOfString:@"mage" options:NSCaseInsensitiveSearch].location != NSNotFound)
+                    [o appendFormat:@"  %@  %@  %s\n", NSStringFromClass(k), sel, method_getTypeEncoding(ms[i])];
+            }
+            free(ms);
+        }
+    }
+    [[NSFileManager defaultManager] createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES
+                                               attributes:nil error:nil];
+    [o writeToFile:[kDebugDir stringByAppendingString:@"/debug.txt"] atomically:YES
+          encoding:NSUTF8StringEncoding error:nil];
+}
 
 #pragma mark - ctor
 
@@ -228,6 +283,13 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark) {
     gBundledPack = base;
     NSLog(@"[ColorOSIcons] loaded, bundled pack: %@", base ?: @"NOT FOUND");
     loadPrefs();
+
+    Class ic = NSClassFromString(@"SBApplicationIcon");
+    gHookInstalled = ic && [ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)];
+    if (gHookInstalled) { %init(IconHook); }
+    NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
 
     int t1, t2;
     notify_register_dispatch("com.coloros.icons/reload", &t1, dispatch_get_main_queue(), ^(int t) {
