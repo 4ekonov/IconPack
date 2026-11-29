@@ -1,4 +1,4 @@
-// ColorOSIcons v0.1.4
+// ColorOSIcons v0.1.5
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -40,6 +40,7 @@ static BOOL gEnabled = YES, gUsePack = YES, gRestyleOthers = YES;
 static NSString *gStyle = @"auto";
 static CGFloat gGlyphScale = 1.0;
 static CGFloat gIconScale = 1.0;
+static BOOL gQuickPanel = YES;
 static NSString *gBundledPack = nil;
 static BOOL gHookInstalled = NO;
 static int gCalls = 0;
@@ -68,6 +69,7 @@ static void loadPrefs(void) {
     gGlyphScale    = (v = [d objectForKey:@"glyphScale"])    ? [v doubleValue] : 1.0;
     gIconScale     = (v = [d objectForKey:@"iconScale"])    ? [v doubleValue] : 1.0;
     if (gIconScale < 0.6 || gIconScale > 1.4) gIconScale = 1.0;
+    gQuickPanel    = (v = [d objectForKey:@"quickPanel"])    ? [v boolValue] : YES;
     NSString *s = [d stringForKey:@"style"];
     gStyle = s.length ? s : @"auto";
     if (gGlyphScale < 0.5 || gGlyphScale > 1.4) gGlyphScale = 1.0;
@@ -330,11 +332,123 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
 %end
 %end
 
+#pragma mark - quick panel (shown while the home screen is in edit mode)
+
+static void RespringNow(void) {
+    id app = [UIApplication sharedApplication];
+    if ([app respondsToSelector:@selector(_relaunchSpringBoardNow)])
+        [(SpringBoard *)app _relaunchSpringBoardNow];
+    else
+        exit(0);
+}
+
+static void SetPref(NSString *key, id value) {
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDomain];
+    [d setObject:value forKey:key];
+    [d synchronize];
+    loadPrefs();
+}
+
+static UIView *gPanel = nil;
+
+static void HidePanel(void) {
+    UIView *p = gPanel;
+    gPanel = nil;
+    if (!p) return;
+    [UIView animateWithDuration:0.2 animations:^{ p.alpha = 0; } completion:^(BOOL f) { [p removeFromSuperview]; }];
+}
+
+static UILabel *PanelLabel(NSString *text, CGRect frame, CGFloat size, UIFontWeight weight) {
+    UILabel *l = [[UILabel alloc] initWithFrame:frame];
+    l.text = text;
+    l.textColor = [UIColor whiteColor];
+    l.font = [UIFont systemFontOfSize:size weight:weight];
+    return l;
+}
+
+static void ShowPanel(UIViewController *vc) {
+    if (gPanel) { [gPanel removeFromSuperview]; gPanel = nil; }
+    UIView *host = vc.view;
+    if (!host || host.bounds.size.width < 100) return;
+
+    CGFloat w = MIN(host.bounds.size.width - 32, 420), h = 196;
+    CGFloat bottom = host.safeAreaInsets.bottom;
+    UIVisualEffectView *panel = [[UIVisualEffectView alloc]
+        initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    panel.frame = CGRectMake((host.bounds.size.width - w) / 2, host.bounds.size.height - h - bottom - 24, w, h);
+    panel.layer.cornerRadius = 26;
+    panel.layer.cornerCurve = kCACornerCurveContinuous;
+    panel.clipsToBounds = YES;
+    panel.autoresizingMask = UIViewAutoresizingFlexibleTopMargin | UIViewAutoresizingFlexibleLeftMargin |
+                             UIViewAutoresizingFlexibleRightMargin;
+    UIView *c = panel.contentView;
+
+    [c addSubview:PanelLabel(@"Тема и размер иконок", CGRectMake(18, 12, w - 36, 22), 16, UIFontWeightSemibold)];
+
+    NSArray<NSString *> *values = @[@"auto", @"light", @"dark"];
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Авто", @"Светлая", @"Тёмная"]];
+    seg.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    seg.frame = CGRectMake(18, 42, w - 36, 32);
+    NSUInteger idx = [values indexOfObject:gStyle];
+    seg.selectedSegmentIndex = idx == NSNotFound ? 0 : idx;
+    __weak UISegmentedControl *wseg = seg;
+    [seg addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        SetPref(@"style", values[MAX(0, wseg.selectedSegmentIndex)]);
+    }] forControlEvents:UIControlEventValueChanged];
+    [c addSubview:seg];
+
+    [c addSubview:PanelLabel(@"Размер", CGRectMake(18, 88, 70, 30), 15, UIFontWeightRegular)];
+    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(88, 88, w - 88 - 18, 30)];
+    sl.minimumValue = 0.7; sl.maximumValue = 1.3; sl.value = gIconScale;
+    sl.overrideUserInterfaceStyle = UIUserInterfaceStyleDark;
+    __weak UISlider *wsl = sl;
+    [sl addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        float v = wsl.value;
+        if (fabsf(v - 1.0f) < 0.04f) { v = 1.0f; wsl.value = v; }   // snap to 100%
+        SetPref(@"iconScale", @(v));
+    }] forControlEvents:UIControlEventValueChanged];
+    [c addSubview:sl];
+
+    UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
+    apply.frame = CGRectMake(18, h - 62, w - 36, 44);
+    apply.backgroundColor = [UIColor colorWithRed:0.22 green:0.78 blue:0.42 alpha:1];
+    apply.layer.cornerRadius = 14;
+    apply.layer.cornerCurve = kCACornerCurveContinuous;
+    [apply setTitle:@"Применить (респринг)" forState:UIControlStateNormal];
+    [apply setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    apply.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
+    [apply addAction:[UIAction actionWithHandler:^(UIAction *a) { RespringNow(); }]
+        forControlEvents:UIControlEventTouchUpInside];
+    [c addSubview:apply];
+
+    panel.alpha = 0;
+    [host addSubview:panel];
+    [host bringSubviewToFront:panel];
+    gPanel = panel;
+    [UIView animateWithDuration:0.25 animations:^{ panel.alpha = 1; }];
+}
+
+@interface SBRootFolderController : UIViewController
+@end
+
+%group HookEditing
+%hook SBRootFolderController
+- (void)setEditing:(BOOL)editing animated:(BOOL)animated {
+    %orig;
+    if (!gEnabled || !gQuickPanel) { HidePanel(); return; }
+    UIViewController *vc = (UIViewController *)self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (editing) ShowPanel(vc); else HidePanel();
+    });
+}
+%end
+%end
+
 #pragma mark - diagnostics
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.1.4 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.1.5 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -369,18 +483,20 @@ static void DumpDiagnostics(void) {
 }
 
 static void DumpProbe(void) {
-    NSArray *names = @[@"SBIcon", @"SBLeafIcon", @"SBApplicationIcon", @"SBFolderIcon", @"SBWidgetIcon", @"SBHWidgetIcon",
-        @"SBIconView", @"SBFolderIconView", @"SBFolderIconImageView", @"SBIconListView", @"SBIconListModel",
+    NSArray *names = @[@"SBIcon", @"SBFolderIcon", @"SBWidgetIcon", @"SBHWidgetIcon", @"SBIconView",
+        @"SBFolderIconView", @"SBFolderIconImageView", @"SBIconListView", @"SBIconListModel",
         @"SBIconListGridLayout", @"SBIconListGridLayoutConfiguration", @"SBHIconManager", @"SBIconController",
-        @"SBFolderController", @"SBFolderView", @"SBRootFolderView", @"SBRootFolderController", @"SBHIconGridSizeClass"];
-    NSArray *keys = @[@"gridsize", @"sizeclass", @"supportedgrid", @"editing", @"resiz", @"iconsize",
-        @"foldericon", @"miniicon", @"minicell", @"gridsizeclass", @"layoutforicon", @"spanning", @"columns", @"rows"];
-    NSMutableString *o = [NSMutableString stringWithFormat:@"ColorOSIcons probe, iOS %@\n", [UIDevice currentDevice].systemVersion];
+        @"SBHIconGridSizeClass", @"SBFolder", @"SBFolderSettings"];
+    NSArray *keys = @[@"gridsize", @"sizeclass", @"supportedgrid", @"resiz", @"iconsize", @"miniicon",
+        @"minicell", @"layoutforicon", @"spanning", @"iconlayout", @"gridcell", @"foldericonview", @"iconviewfor",
+        @"launch", @"tapped", @"touchupinside", @"iconview:"];
+    NSMutableString *o = [NSMutableString stringWithFormat:@"probe iOS %@\n", [UIDevice currentDevice].systemVersion];
     for (NSString *n in names) {
         Class c = NSClassFromString(n);
         if (!c) { [o appendFormat:@"\n[%@] NOT FOUND\n", n]; continue; }
         [o appendFormat:@"\n[%@] super=%@\n", n, class_getSuperclass(c)];
-        for (Class k = c; k && k != [NSObject class] && k != [UIView class] && k != [UIResponder class]; k = class_getSuperclass(k)) {
+        for (Class k = c; k && k != [NSObject class] && k != [UIView class] && k != [UIResponder class]
+                          && k != [UIViewController class]; k = class_getSuperclass(k)) {
             unsigned cnt = 0;
             Method *ms = class_copyMethodList(k, &cnt);
             for (unsigned i = 0; i < cnt; i++) {
@@ -388,7 +504,7 @@ static void DumpProbe(void) {
                 NSString *low = sel.lowercaseString;
                 for (NSString *key in keys) {
                     if ([low containsString:key]) {
-                        [o appendFormat:@"  %@  %@  %s\n", NSStringFromClass(k), sel, method_getTypeEncoding(ms[i])];
+                        [o appendFormat:@" %@ %@ %s\n", NSStringFromClass(k), sel, method_getTypeEncoding(ms[i])];
                         break;
                     }
                 }
@@ -396,8 +512,22 @@ static void DumpProbe(void) {
             free(ms);
         }
     }
-    [[NSFileManager defaultManager] createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
-    [o writeToFile:[kDebugDir stringByAppendingString:@"/debug2.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    // Many small files (<3 KB each): long text gets cut when pasted into a chat.
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSMutableString *cur = [NSMutableString string];
+    int idx = 1;
+    for (NSString *ln in [o componentsSeparatedByString:@"\n"]) {
+        if (cur.length && cur.length + ln.length + 1 > 3000) {
+            [cur writeToFile:[NSString stringWithFormat:@"%@/probe_%d.txt", kDebugDir, idx++] atomically:YES
+                    encoding:NSUTF8StringEncoding error:nil];
+            cur = [NSMutableString string];
+        }
+        [cur appendFormat:@"%@\n", ln];
+    }
+    [cur writeToFile:[NSString stringWithFormat:@"%@/probe_%d.txt", kDebugDir, idx] atomically:YES
+            encoding:NSUTF8StringEncoding error:nil];
+    NSLog(@"[ColorOSIcons] probe written: %d files", idx);
 }
 
 #pragma mark - ctor
@@ -415,6 +545,7 @@ static void DumpProbe(void) {
     if ([ic instancesRespondToSelector:@selector(iconImageWithInfo:)])           { %init(HookIconImage); }
     if ([ic instancesRespondToSelector:@selector(unmaskedIconImageWithInfo:)])   { %init(HookUnmasked); }
     if (NSClassFromString(@"SBIconImageView")) { %init(HookImageView); }
+    if (NSClassFromString(@"SBRootFolderController")) { %init(HookEditing); }
     NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpProbe(); });
@@ -427,10 +558,6 @@ static void DumpProbe(void) {
     // Settings -> "Apply (respring)". Icons are cached by SpringBoard, so a respring is needed.
     notify_register_dispatch("com.coloros.icons/respring", &t2, dispatch_get_main_queue(), ^(int t) {
         loadPrefs();
-        id app = [UIApplication sharedApplication];
-        if ([app respondsToSelector:@selector(_relaunchSpringBoardNow)])
-            [(SpringBoard *)app _relaunchSpringBoardNow];
-        else
-            exit(0);
+        RespringNow();
     });
 }
