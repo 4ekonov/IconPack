@@ -298,7 +298,7 @@ def g_gamecenter(m):
 
 
 # ----------------------------------------------------------- icon table
-# (bundle id, light tile gradient, accent used on dark tile, glyph, light-mode F color override)
+# (bundle id, light tile gradient, accent used on dark tile, glyph)
 WHITE_TILE = ("#FFFFFF", "#ECEEF2")
 ICONS = [
     ("com.apple.mobilephone",     ("#46E07C", "#18B04F"), "#3DDC6B", g_phone),
@@ -377,8 +377,10 @@ def main():
             out.mkdir(parents=True, exist_ok=True)
             pg.set_content(
                 '<html><body style="margin:0;background:transparent">'
-                + svg.replace('viewBox="0 0 1024 1024" width="1024" height="1024"', 'viewBox="0 0 1024 1024" width="512" height="512"') + '</body></html>')
+                + svg.replace('viewBox="0 0 1024 1024" width="1024" height="1024"',
+                              'viewBox="0 0 1024 1024" width="512" height="512"') + '</body></html>')
             pg.screenshot(path=str(out / f"{bid}.png"), clip={"x": 0, "y": 0, "width": 512, "height": 512})
+
         # contact sheet preview (rounded like on a home screen)
         def sheet(mode, bgcol):
             cells = "".join(
@@ -389,7 +391,8 @@ def main():
                     f'gap:20px;">{cells}</div>')
         PREVIEW.parent.mkdir(parents=True, exist_ok=True)
         html = PREVIEW.with_suffix(".html")
-        html.write_text('<body style="margin:0;display:flex">' + sheet("light", "#8fa6c4") + sheet("dark", "#1d2430") + '</body>')
+        html.write_text('<body style="margin:0;display:flex">' + sheet("light", "#8fa6c4") + sheet("dark", "#1d2430")
+                        + '</body>')
         pg2 = b.new_page(viewport={"width": 1760, "height": 600})
         pg2.goto(html.as_uri())
         pg2.wait_for_timeout(500)

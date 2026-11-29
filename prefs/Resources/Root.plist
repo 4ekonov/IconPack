@@ -42,6 +42,34 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Запуск приложений из папки без открытия</string>
+			<key>key</key>
+			<string>folderQuickLaunch</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>label</key>
+			<string>Размеры иконок и папок (тянуть за дугу в режиме редактирования)</string>
+			<key>key</key>
+			<string>resizeEnabled</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>Тема иконок</string>
@@ -159,6 +187,20 @@
 			<string>com.coloros.icons</string>
 			<key>PostNotification</key>
 			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Если после включения размеров SpringBoard упал, твик сам отключает эту функцию. Нажми, чтобы включить снова, затем примени респринг.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Сбросить защиту от вылетов</string>
+			<key>action</key>
+			<string>resetGuard</string>
 		</dict>
 		<dict>
 			<key>cell</key>

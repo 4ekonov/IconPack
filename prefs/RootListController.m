@@ -17,4 +17,10 @@
     notify_post("com.coloros.icons/respring");
 }
 
+- (void)resetGuard {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:@"/var/mobile/Library/ColorOSIcons/.disabled" error:nil];
+    [fm removeItemAtPath:@"/var/mobile/Library/ColorOSIcons/.starting" error:nil];
+}
+
 @end

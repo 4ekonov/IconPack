@@ -1,4 +1,4 @@
-// ColorOSIcons v0.1.5
+// ColorOSIcons v0.3.0
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -17,6 +17,7 @@
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 
 typedef struct {
     CGSize size;
@@ -28,6 +29,23 @@ typedef struct {
 - (NSString *)applicationBundleID;
 - (NSString *)leafIdentifier;
 @end
+
+@interface SBIconView : UIView
+- (id)icon;
+- (id)iconImageView;
+@end
+
+@interface SBSApplicationShortcutItem : NSObject
+- (void)setType:(NSString *)t;
+- (NSString *)type;
+- (void)setLocalizedTitle:(NSString *)t;
+@end
+
+typedef struct { unsigned short columns; unsigned short rows; } SBHIconGridSize;
+typedef struct { SBHIconGridSize sizes[5]; } SBHIconGridSizeClassSizes;   // default, small, medium, large, extraLarge
+typedef struct { unsigned int areas[5]; } SBHIconGridSizeClassAreas;
+
+static void RefreshIconViews(UIView *root);
 
 @interface SpringBoard : UIApplication
 - (void)_relaunchSpringBoardNow;
@@ -41,6 +59,15 @@ static NSString *gStyle = @"auto";
 static CGFloat gGlyphScale = 1.0;
 static CGFloat gIconScale = 1.0;
 static BOOL gQuickPanel = YES;
+static BOOL gFolderLaunch = YES;
+static BOOL gResizeEnabled = YES;   // pref
+static BOOL gResizeActive = NO;     // pref && crash guard not tripped
+static BOOL gGuardTripped = NO;
+static BOOL gEditing = NO;
+static NSUInteger gBaseBit = 0;
+static NSString *const kMarker = @"/var/mobile/Library/ColorOSIcons/.starting";
+static NSString *const kDisabled = @"/var/mobile/Library/ColorOSIcons/.disabled";
+static inline BOOL CustomClass(NSUInteger c) { return gResizeActive && c >= 2 && c <= 4; }
 static NSString *gBundledPack = nil;
 static BOOL gHookInstalled = NO;
 static int gCalls = 0;
@@ -70,6 +97,8 @@ static void loadPrefs(void) {
     gIconScale     = (v = [d objectForKey:@"iconScale"])    ? [v doubleValue] : 1.0;
     if (gIconScale < 0.6 || gIconScale > 1.4) gIconScale = 1.0;
     gQuickPanel    = (v = [d objectForKey:@"quickPanel"])    ? [v boolValue] : YES;
+    gFolderLaunch  = (v = [d objectForKey:@"folderQuickLaunch"]) ? [v boolValue] : YES;
+    gResizeEnabled = (v = [d objectForKey:@"resizeEnabled"])     ? [v boolValue] : YES;
     NSString *s = [d stringForKey:@"style"];
     gStyle = s.length ? s : @"auto";
     if (gGlyphScale < 0.5 || gGlyphScale > 1.4) gGlyphScale = 1.0;
@@ -262,6 +291,105 @@ static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark, BOOL cli
     return out;
 }
 
+// Wide / tall icons (resizable sizes): re-use the themed square icon as a source, take its tile
+// gradient and glyph, and re-compose them on a wide/tall tile. Falls back to aspect-fill.
+static UIImage *ComposeNonSquare(UIImage *src, SBIconImageInfo info, BOOL clip) {
+    if (!src.CGImage) return nil;
+    CGFloat sc = RenderScale(info);
+    CGFloat side = MIN(info.size.width, info.size.height);
+    size_t S = (size_t)ceil(side * sc) * 2;
+    if (S < 32) return nil;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef bc = CGBitmapContextCreate(NULL, S, S, 8, S * 4, cs,
+                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+    CGColorSpaceRelease(cs);
+    if (!bc) return nil;
+    CGContextSetInterpolationQuality(bc, kCGInterpolationHigh);
+    CGContextDrawImage(bc, CGRectMake(0, 0, S, S), src.CGImage);
+    Px *px = (Px *)CGBitmapContextGetData(bc);
+    if (!px) { CGContextRelease(bc); return nil; }
+
+    size_t in = MAX((size_t)4, S / 40);
+    size_t xs[3] = { S / 4, S / 2, 3 * S / 4 };
+    Px tp[3], bp[3]; int nt = 0, nb = 0;
+    for (int i = 0; i < 3; i++) {
+        Px p = px[in * S + xs[i]];           if (p.a >= 250) tp[nt++] = p;
+        Px q = px[(S - 1 - in) * S + xs[i]]; if (q.a >= 250) bp[nb++] = q;
+    }
+    CGFloat tr = 0, tg = 0, tb = 0, br = 0, bg = 0, bb = 0, dev = 0;
+    BOOL flat = (nt >= 2 && nb >= 2);
+    if (flat) {
+        for (int i = 0; i < nt; i++) { tr += tp[i].r; tg += tp[i].g; tb += tp[i].b; }
+        for (int i = 0; i < nb; i++) { br += bp[i].r; bg += bp[i].g; bb += bp[i].b; }
+        tr /= nt; tg /= nt; tb /= nt; br /= nb; bg /= nb; bb /= nb;
+        for (int i = 0; i < nt; i++) {
+            CGFloat a = tp[i].r - tr, b = tp[i].g - tg, c = tp[i].b - tb;
+            dev = MAX(dev, sqrt(a * a + b * b + c * c));
+        }
+        for (int i = 0; i < nb; i++) {
+            CGFloat a = bp[i].r - br, b = bp[i].g - bg, c = bp[i].b - bb;
+            dev = MAX(dev, sqrt(a * a + b * b + c * c));
+        }
+        if (dev > 34) flat = NO;
+    }
+
+    CGImageRef glyph = NULL;
+    if (flat) {
+        for (size_t y = 0; y < S; y++) {
+            CGFloat t = (CGFloat)y / (S - 1);
+            CGFloat er = tr + (br - tr) * t, eg = tg + (bg - tg) * t, eb = tb + (bb - tb) * t;
+            for (size_t x = 0; x < S; x++) {
+                size_t i = y * S + x;
+                Px p = px[i];
+                if (p.a == 0) continue;
+                CGFloat r = p.r, g = p.g, b = p.b;
+                if (p.a < 255) { r = r * 255.0 / p.a; g = g * 255.0 / p.a; b = b * 255.0 / p.a; }
+                CGFloat dr = r - er, dg = g - eg, db = b - eb;
+                CGFloat d = sqrt(dr * dr + dg * dg + db * db);
+                CGFloat k = (d - 18.0) / (64.0 - 18.0);
+                k = k < 0 ? 0 : (k > 1 ? 1 : k);
+                CGFloat a = k * k * (3 - 2 * k) * (p.a / 255.0);
+                px[i].r = (uint8_t)(r * a); px[i].g = (uint8_t)(g * a); px[i].b = (uint8_t)(b * a); px[i].a = (uint8_t)(a * 255);
+            }
+        }
+        glyph = CGBitmapContextCreateImage(bc);
+    }
+    CGContextRelease(bc);
+
+    UIImage *out = [Renderer(info) imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        CGContextRef c = ctx.CGContext;
+        CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
+        CGSize sz = info.size;
+        if (clip) {
+            CGPathRef p = CreateIconPath(sz, info.continuousCornerRadius);
+            CGContextAddPath(c, p);
+            CGContextClip(c);
+            CGPathRelease(p);
+        }
+        if (glyph) {
+            CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+            CGFloat comps[8] = { tr / 255, tg / 255, tb / 255, 1,   br / 255, bg / 255, bb / 255, 1 };
+            CGFloat locs[2] = { 0, 1 };
+            CGGradientRef gr = CGGradientCreateWithColorComponents(rgb, comps, locs, 2);
+            CGContextDrawLinearGradient(c, gr, CGPointMake(0, 0), CGPointMake(0, sz.height), 0);
+            CGGradientRelease(gr);
+            CGColorSpaceRelease(rgb);
+            CGContextSaveGState(c);
+            CGContextTranslateCTM(c, 0, sz.height);
+            CGContextScaleCTM(c, 1, -1);
+            CGFloat gsz = side * gGlyphScale;
+            CGContextDrawImage(c, CGRectMake((sz.width - gsz) / 2, (sz.height - gsz) / 2, gsz, gsz), glyph);
+            CGContextRestoreGState(c);
+        } else {
+            CGFloat m = MAX(sz.width, sz.height);
+            [src drawInRect:CGRectMake((sz.width - m) / 2, (sz.height - m) / 2, m, m)];
+        }
+    }];
+    if (glyph) CGImageRelease(glyph);
+    return out;
+}
+
 #pragma mark - hook
 
 static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSString *tag) {
@@ -276,6 +404,18 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
     BOOL clip = ![tag isEqualToString:@"unmasked"];
     @try {
         BOOL dark = IsDark();
+        if (gResizeActive && fabs(info.size.width - info.size.height) > 3) {
+            CGFloat side = MIN(info.size.width, info.size.height);
+            SBIconImageInfo sq = info;
+            sq.size = CGSizeMake(side, side);
+            UIImage *srcImg = nil;
+            if ([icon respondsToSelector:@selector(unmaskedIconImageWithInfo:)])
+                srcImg = ((UIImage *(*)(id, SEL, SBIconImageInfo))objc_msgSend)(icon, @selector(unmaskedIconImageWithInfo:), sq);
+            UIImage *wide = ComposeNonSquare(srcImg ?: orig, info, clip);
+            if (wide) { Note(key, @"nonsquare"); return wide; }
+            Note(key, @"nonsquare failed");
+            return orig;
+        }
         if (gUsePack) {
             UIImage *pk = PackIcon(bid, info, dark, clip);
             if (pk) { Note(key, @"pack"); return pk; }
@@ -335,6 +475,7 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
 #pragma mark - quick panel (shown while the home screen is in edit mode)
 
 static void RespringNow(void) {
+    [[NSFileManager defaultManager] removeItemAtPath:kMarker error:nil];
     id app = [UIApplication sharedApplication];
     if ([app respondsToSelector:@selector(_relaunchSpringBoardNow)])
         [(SpringBoard *)app _relaunchSpringBoardNow];
@@ -435,6 +576,11 @@ static void ShowPanel(UIViewController *vc) {
 %hook SBRootFolderController
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated {
     %orig;
+    gEditing = editing;
+    if (gResizeActive) {
+        UIView *rv = ((UIViewController *)self).view;
+        dispatch_async(dispatch_get_main_queue(), ^{ RefreshIconViews(rv); });
+    }
     if (!gEnabled || !gQuickPanel) { HidePanel(); return; }
     UIViewController *vc = (UIViewController *)self;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -444,11 +590,655 @@ static void ShowPanel(UIViewController *vc) {
 %end
 %end
 
+#pragma mark - folders: open an app straight from the folder icon (no need to open the folder)
+
+static __weak UIView *gTouchView = nil;
+static CGPoint gTouchPoint;
+
+static NSUInteger UIntCall(id obj, SEL sel) {
+    return [obj respondsToSelector:sel] ? ((NSUInteger (*)(id, SEL))objc_msgSend)(obj, sel) : 0;
+}
+
+// If the last touch landed on one of the mini icons of a folder icon, launch that app and return YES.
+static BOOL TryLaunchFromFolderIcon(id iconViewObj) {
+    @try {
+        UIView *iv = iconViewObj;
+        if (![iv isKindOfClass:[UIView class]] || iv != gTouchView) return NO;
+        if ([iv respondsToSelector:@selector(isEditing)] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(iv, @selector(isEditing))) return NO;
+
+        id icon = [(SBIconView *)iv icon];
+        Class folderIconClass = NSClassFromString(@"SBFolderIcon");
+        if (!folderIconClass || ![icon isKindOfClass:folderIconClass]) return NO;
+
+        UIView *img = [(SBIconView *)iv iconImageView];
+        SEL fSel = @selector(frameForMiniIconAtIndex:);
+        if (![img respondsToSelector:fSel]) { Note(@"folder", @"no frameForMiniIconAtIndex:"); return NO; }
+
+        NSUInteger first = UIntCall(img, @selector(firstVisibleMiniIconIndex));
+        NSUInteger last = UIntCall(img, @selector(lastVisibleMiniIconIndex));
+        NSUInteger listIdx = UIntCall(img, @selector(visibleMiniIconListIndex));
+        if (last < first || last - first > 30) { Note(@"folder", @"bad index range"); return NO; }
+
+        CGPoint p = [iv convertPoint:gTouchPoint toView:img];
+        id folder = [icon respondsToSelector:@selector(folder)] ? [icon performSelector:@selector(folder)] : nil;
+        NSArray *lists = [folder respondsToSelector:@selector(lists)] ? [folder performSelector:@selector(lists)] : nil;
+        if (listIdx >= lists.count) { Note(@"folder", @"no list"); return NO; }
+        id list = lists[listIdx];
+        NSArray *icons = [list respondsToSelector:@selector(icons)] ? [list performSelector:@selector(icons)] : nil;
+
+        for (NSUInteger k = first; k <= last; k++) {
+            CGRect r = ((CGRect (*)(id, SEL, NSUInteger))objc_msgSend)(img, fSel, k);
+            if (!CGRectContainsPoint(CGRectInset(r, -2, -2), p)) continue;
+            if (k >= icons.count) { Note(@"folder", @"mini index out of range"); return NO; }
+            id target = icons[k];
+            if ([target isKindOfClass:folderIconClass]) return NO;
+            if ([target respondsToSelector:@selector(isLaunchEnabled)] &&
+                !((BOOL (*)(id, SEL))objc_msgSend)(target, @selector(isLaunchEnabled))) return NO;
+            SEL launch = @selector(launchFromLocation:context:);
+            if (![target respondsToSelector:launch]) { Note(@"folder", @"no launchFromLocation"); return NO; }
+            id loc = [iv respondsToSelector:@selector(location)] ? [iv performSelector:@selector(location)] : nil;
+            ((void (*)(id, SEL, id, id))objc_msgSend)(target, launch, loc, nil);
+            Note(@"folder launch", NSStringFromClass([target class]));
+            return YES;
+        }
+    } @catch (NSException *e) {
+        Note(@"folder", [NSString stringWithFormat:@"exception %@", e.name]);
+    }
+    return NO;
+}
+
+%group HookFolderLaunch
+%hook SBIconView
+- (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
+    UITouch *t = touches.anyObject;
+    if (t) { gTouchView = (UIView *)self; gTouchPoint = [t locationInView:(UIView *)self]; }
+    %orig;
+}
+%end
+%hook SBHIconManager
+- (void)iconTapped:(id)iconView {
+    if (gEnabled && gFolderLaunch && TryLaunchFromFolderIcon(iconView)) return;
+    %orig;
+}
+%end
+%end
+
+#pragma mark - resizable icons and folders (2x1, 1x2, 2x2)
+
+static void RefreshIconViews(UIView *root) {
+    Class iv = NSClassFromString(@"SBIconView");
+    if (!root || !iv) return;
+    if ([root isKindOfClass:iv]) [root setNeedsLayout];
+    for (UIView *sub in root.subviews) RefreshIconViews(sub);
+}
+
+static id Call0(id o, NSString *name) {
+    SEL sel = NSSelectorFromString(name);
+    return (o && [o respondsToSelector:sel]) ? ((id (*)(id, SEL))objc_msgSend)(o, sel) : nil;
+}
+
+static NSString *IconKey(id icon) {
+    for (NSString *n in @[@"applicationBundleID", @"uniqueIdentifier", @"nodeIdentifier", @"leafIdentifier"]) {
+        id v = Call0(icon, n);
+        if ([v isKindOfClass:[NSString class]] && [v length]) return v;
+    }
+    return nil;
+}
+
+static SBHIconGridSizeClassSizes CustomizeSizes(SBHIconGridSizeClassSizes s) {
+    if (!gResizeActive) return s;
+    if (s.sizes[0].columns != 1 || s.sizes[0].rows != 1) return s;
+    s.sizes[1] = (SBHIconGridSize){ 2, 1 };   // class 2: wide
+    s.sizes[2] = (SBHIconGridSize){ 1, 2 };   // class 3: tall
+    s.sizes[3] = (SBHIconGridSize){ 2, 2 };   // class 4: big
+    return s;
+}
+
+static SBHIconGridSize CustomizeSize(NSUInteger cls, SBHIconGridSize o) {
+    switch (cls) {
+        case 2: return (SBHIconGridSize){ 2, 1 };
+        case 3: return (SBHIconGridSize){ 1, 2 };
+        case 4: return (SBHIconGridSize){ 2, 2 };
+    }
+    return o;
+}
+
+// n1 = native info of the 1x1 class, n2 = native info of the 2x2 ("small") class
+static SBIconImageInfo CustomInfo(NSUInteger cls, SBIconImageInfo n1, SBIconImageInfo n2) {
+    SBIconImageInfo r = n1;
+    switch (cls) {
+        case 2: r.size = CGSizeMake(n2.size.width, n1.size.height); break;
+        case 3: r.size = CGSizeMake(n1.size.width, n2.size.height); break;
+        case 4: r.size = n2.size; break;
+    }
+    return r;
+}
+
+static NSUInteger ExtendSupported(id icon, NSUInteger m) {
+    if (!gResizeActive) return m;
+    if (!gBaseBit && m && (m & (m - 1)) == 0) {
+        gBaseBit = m;
+        Note(@"classcheck", [NSString stringWithFormat:@"base mask %lu, gridSizeClass %lu",
+                             (unsigned long)m, (unsigned long)UIntCall(icon, @selector(gridSizeClass))]);
+    }
+    if (!gBaseBit) return m;
+    return m | (gBaseBit << 1) | (gBaseBit << 2) | (gBaseBit << 3);
+}
+
+static void SaveSize(NSString *key, NSUInteger cls) {
+    if (!key) return;
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kDomain];
+    NSMutableDictionary *m = [[d dictionaryForKey:@"sizes"] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (cls <= 1) [m removeObjectForKey:key]; else m[key] = @(cls);
+    [d setObject:m forKey:@"sizes"];
+    [d synchronize];
+}
+
+static void ResizeIconView(UIView *iv, NSUInteger cls) {
+    @try {
+        id icon = [(SBIconView *)iv icon];
+        Class lvClass = NSClassFromString(@"SBIconListView");
+        UIView *lv = iv;
+        while (lv && ![lv isKindOfClass:lvClass]) lv = lv.superview;
+        if (!icon || !lv) { Note(@"resize", @"no list view"); return; }
+        id model = Call0(lv, @"model");
+        NSUInteger opts = UIntCall(lv, @selector(gridCellInfoOptions));
+        SEL sel = @selector(changeGridSizeClassOfContainedIcon:toGridSizeClass:gridCellInfoOptions:);
+        if (![model respondsToSelector:sel]) { Note(@"resize", @"model cannot change size class"); return; }
+        ((id (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(model, sel, icon, cls, opts);
+        SaveSize(IconKey(icon), cls);
+        Note(@"resize", [NSString stringWithFormat:@"%@ -> %lu", IconKey(icon), (unsigned long)cls]);
+        [lv setNeedsLayout];
+        [lv layoutIfNeeded];
+    } @catch (NSException *e) {
+        Note(@"resize", [NSString stringWithFormat:@"exception %@", e.name]);
+    }
+}
+
+// Re-apply sizes after a respring (SpringBoard may not persist custom sizes for app icons itself).
+static void ReapplySizes(void) {
+    @try {
+        NSDictionary *sizes = [[[NSUserDefaults alloc] initWithSuiteName:kDomain] dictionaryForKey:@"sizes"];
+        if (!sizes.count) return;
+        id ctrl = Call0(NSClassFromString(@"SBIconController"), @"sharedInstance");
+        id mgr = Call0(ctrl, @"iconManager");
+        id model = Call0(mgr, @"iconModel") ?: Call0(ctrl, @"model");
+        id root = Call0(model, @"rootFolder");
+        NSArray *lists = Call0(root, @"lists");
+        NSUInteger opts = UIntCall(mgr, @selector(gridCellInfoOptions));
+        SEL sel = @selector(changeGridSizeClassOfContainedIcon:toGridSizeClass:gridCellInfoOptions:);
+        int n = 0;
+        for (id list in lists) {
+            NSArray *icons = [Call0(list, @"icons") copy];
+            for (id icon in icons) {
+                NSString *key = IconKey(icon);
+                NSNumber *want = key ? sizes[key] : nil;
+                if (!want || ![list respondsToSelector:sel]) continue;
+                if (UIntCall(icon, @selector(gridSizeClass)) == want.unsignedIntegerValue) continue;
+                ((id (*)(id, SEL, id, NSUInteger, NSUInteger))objc_msgSend)(list, sel, icon, want.unsignedIntegerValue, opts);
+                n++;
+            }
+        }
+        Note(@"reapply", [NSString stringWithFormat:@"%d changed (lists=%lu)", n, (unsigned long)lists.count]);
+    } @catch (NSException *e) {
+        Note(@"reapply", [NSString stringWithFormat:@"exception %@", e.name]);
+    }
+}
+
+#pragma mark corner-arc handle: stretch an icon / folder freely by dragging (edit mode)
+
+static const NSInteger kHandleTag = 0xC0105;
+
+static __weak UIView *gDragView = nil;
+static __weak UIScrollView *gDragScroll = nil;
+static BOOL gDragScrollWas = YES;
+static CGPoint gDragStart;
+static CGRect gDragBase;                 // icon image rect (icon view coordinates) when the drag began
+static CGSize gSizes[5];                 // image size of grid classes 1..4
+static NSUInteger gDragStartClass = 1, gDragClass = 1;
+static CAShapeLayer *gOutline = nil;
+static UISelectionFeedbackGenerator *gTick = nil;
+
+static inline CGFloat COIClamp(CGFloat v, CGFloat lo, CGFloat hi) { return v < lo ? lo : (v > hi ? hi : v); }
+static inline CGFloat COITileRadius(CGSize s) { return MIN(0.225 * MIN(s.width, s.height), 30.0); }
+static inline NSUInteger COIClassForSpan(BOOL wide, BOOL tall) { return wide ? (tall ? 4 : 2) : (tall ? 3 : 1); }
+
+static UIView *COIListViewOf(UIView *v) {
+    Class lc = NSClassFromString(@"SBIconListView");
+    if (!lc) return nil;
+    while (v && ![v isKindOfClass:lc]) v = v.superview;
+    return v;
+}
+
+static CGSize COIClassSize(UIView *lv, NSUInteger c) {
+    SEL s = @selector(iconImageInfoForGridSizeClass:);
+    if (![lv respondsToSelector:s]) return CGSizeZero;
+    SBIconImageInfo i = ((SBIconImageInfo (*)(id, SEL, NSUInteger))objc_msgSend)(lv, s, c);
+    return i.size;
+}
+
+// Scale about the center, but keep the top-left corner of the icon where it is.
+static CGAffineTransform COIStretch(CGSize base, CGFloat sx, CGFloat sy) {
+    CGAffineTransform t = CGAffineTransformMakeScale(sx, sy);
+    t.tx = (sx - 1) * base.width / 2;
+    t.ty = (sy - 1) * base.height / 2;
+    return t;
+}
+
+// Translucent frame that shows which size the icon will snap to; its path springs between sizes.
+static void COISetOutline(UIView *lv, CGRect r, BOOL animated) {
+    if (!gOutline) {
+        gOutline = [CAShapeLayer layer];
+        gOutline.fillColor = [UIColor colorWithWhite:1 alpha:0.10].CGColor;
+        gOutline.strokeColor = [UIColor colorWithWhite:1 alpha:0.9].CGColor;
+        gOutline.lineWidth = 2;
+        gOutline.zPosition = 5;
+        [lv.layer addSublayer:gOutline];
+    }
+    gOutline.frame = lv.bounds;
+    CGFloat R = COITileRadius(r.size);
+    CGPathRef p = CGPathCreateWithRoundedRect(r, R, R, NULL);
+    if (animated && gOutline.path) {
+        CASpringAnimation *a = [CASpringAnimation animationWithKeyPath:@"path"];
+        a.fromValue = (__bridge id)gOutline.path;
+        a.toValue = (__bridge id)p;
+        a.mass = 1; a.stiffness = 300; a.damping = 22;
+        a.duration = a.settlingDuration;
+        [gOutline addAnimation:a forKey:@"coi.path"];
+    }
+    gOutline.path = p;
+    CGPathRelease(p);
+}
+
+static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g);
+
+@interface COIHandle : UIView <UIGestureRecognizerDelegate>
+@property (nonatomic, weak) UIView *iconView;
+@property (nonatomic, strong) CAShapeLayer *arc;
+@property (nonatomic, assign) CGFloat tileRadius;
+- (void)redrawArc;
+@end
+
+@implementation COIHandle
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.backgroundColor = [UIColor clearColor];
+        _arc = [CAShapeLayer layer];
+        _arc.fillColor = nil;
+        _arc.strokeColor = [UIColor whiteColor].CGColor;
+        _arc.lineCap = kCALineCapRound;
+        _arc.lineJoin = kCALineJoinRound;
+        _arc.shadowColor = [UIColor blackColor].CGColor;
+        _arc.shadowOpacity = 0.35f;
+        _arc.shadowRadius = 2.5f;
+        _arc.shadowOffset = CGSizeMake(0, 1);
+        [self.layer addSublayer:_arc];
+
+        // Zero-delay long press = "touch down and track", so it wins against scrolling and the icon-drag lift.
+        UILongPressGestureRecognizer *g = [[UILongPressGestureRecognizer alloc] initWithTarget:self action:@selector(pressed:)];
+        g.minimumPressDuration = 0;
+        g.allowableMovement = CGFLOAT_MAX;
+        g.delegate = self;
+        [self addGestureRecognizer:g];
+    }
+    return self;
+}
+
+// White quarter-circle arc hugging the bottom-right corner of the tile (concentric with its corner),
+// round caps, short straight tails - same shape as the resize mark on the lock-screen clock widget.
+- (void)redrawArc {
+    CGFloat side = self.bounds.size.width;
+    CGFloat R = COIClamp(_tileRadius, 8, side - 4);
+    CGFloat sw = R > 20 ? 4.5 : 3.5;
+    CGFloat r = MAX(R - (sw / 2 + 2.5), 5);
+    CGPoint c = CGPointMake(side - R, side - R);
+    CGFloat tail = MIN(5 + R * 0.15, R * 0.6);
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(c.x + r, c.y - tail)];
+    [p addLineToPoint:CGPointMake(c.x + r, c.y)];
+    [p addArcWithCenter:c radius:r startAngle:0 endAngle:(CGFloat)M_PI_2 clockwise:YES];
+    [p addLineToPoint:CGPointMake(c.x - tail, c.y + r)];
+    _arc.lineWidth = sw;
+    _arc.frame = self.bounds;
+    _arc.path = p.CGPath;
+}
+
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g { return gResizeActive && gEditing; }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)o { return NO; }
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)o { return YES; }
+- (void)pressed:(UILongPressGestureRecognizer *)g { HandleResizeGesture(self, g); }
+
+@end
+
+static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g) {
+    COIHandle *h = (COIHandle *)handle;
+    UIView *iv = h.iconView;
+    UIView *lv = iv ? COIListViewOf(iv) : nil;
+    UIView *img = iv ? [(SBIconView *)iv iconImageView] : nil;
+    if (!lv || ![img isKindOfClass:[UIView class]]) { g.enabled = NO; g.enabled = YES; return; }
+
+    switch (g.state) {
+        case UIGestureRecognizerStateBegan: {
+            if (gDragView) return;
+            for (NSUInteger c = 1; c <= 4; c++) gSizes[c] = COIClassSize(lv, c);
+            if (gSizes[1].width < 8 || gSizes[4].width <= gSizes[1].width + 1 ||
+                gSizes[4].height <= gSizes[1].height + 1) {
+                Note(@"drag", @"bad class sizes");
+                g.enabled = NO; g.enabled = YES;
+                return;
+            }
+            gDragView = iv;
+            gDragStart = [g locationInView:lv];
+            id icon = [(SBIconView *)iv icon];
+            gDragStartClass = (NSUInteger)COIClamp((CGFloat)UIntCall(icon, @selector(gridSizeClass)), 1, 4);
+            gDragClass = gDragStartClass;
+            gDragBase = [iv convertRect:img.bounds fromView:img];
+            UIView *p = lv;
+            while (p && ![p isKindOfClass:[UIScrollView class]]) p = p.superview;
+            gDragScroll = (UIScrollView *)p;
+            gDragScrollWas = gDragScroll.scrollEnabled;
+            gDragScroll.scrollEnabled = NO;
+            [lv bringSubviewToFront:iv];
+            gTick = [[UISelectionFeedbackGenerator alloc] init];
+            [gTick prepare];
+            CGRect b0 = [iv convertRect:gDragBase toView:lv];
+            COISetOutline(lv, CGRectMake(b0.origin.x, b0.origin.y, gSizes[gDragClass].width, gSizes[gDragClass].height), NO);
+            [UIView animateWithDuration:0.25 delay:0 usingSpringWithDamping:0.6 initialSpringVelocity:0.5
+                                options:UIViewAnimationOptionAllowUserInteraction
+                             animations:^{ h.transform = CGAffineTransformMakeScale(1.2, 1.2); } completion:nil];
+        } break;
+
+        case UIGestureRecognizerStateChanged: {
+            if (gDragView != iv) return;
+            CGPoint pt = [g locationInView:lv];
+            CGSize s0 = gDragBase.size;
+            CGFloat w = COIClamp(s0.width + (pt.x - gDragStart.x), gSizes[1].width, gSizes[4].width);
+            CGFloat hh = COIClamp(s0.height + (pt.y - gDragStart.y), gSizes[1].height, gSizes[4].height);
+            img.transform = COIStretch(s0, w / s0.width, hh / s0.height);     // live stretch follows the finger
+            CGFloat side = h.bounds.size.width;
+            h.center = CGPointMake(gDragBase.origin.x + w - side / 2, gDragBase.origin.y + hh - side / 2);
+
+            BOOL wide = w > (gSizes[1].width + gSizes[4].width) / 2;
+            BOOL tall = hh > (gSizes[1].height + gSizes[4].height) / 2;
+            NSUInteger cls = COIClassForSpan(wide, tall);
+            if (cls != gDragClass) {
+                gDragClass = cls;
+                [gTick selectionChanged];
+                [gTick prepare];
+                CGRect b0 = [iv convertRect:gDragBase toView:lv];
+                COISetOutline(lv, CGRectMake(b0.origin.x, b0.origin.y, gSizes[cls].width, gSizes[cls].height), YES);
+            }
+        } break;
+
+        case UIGestureRecognizerStateEnded:
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed: {
+            if (gDragView != iv) return;
+            BOOL commit = (g.state == UIGestureRecognizerStateEnded);
+            NSUInteger cls = commit ? gDragClass : gDragStartClass;
+            NSUInteger startCls = gDragStartClass;
+            CGRect base = gDragBase;
+            CGSize target = gSizes[cls];
+            CGFloat side = h.bounds.size.width;
+            CGAffineTransform tt = COIStretch(base.size, target.width / base.size.width, target.height / base.size.height);
+            CAShapeLayer *outline = gOutline;
+            gOutline = nil;
+            UIScrollView *sv = gDragScroll;
+            BOOL svWas = gDragScrollWas;
+            gTick = nil;
+            [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleMedium] impactOccurred];
+
+            CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+            fade.fromValue = @1; fade.toValue = @0; fade.duration = 0.35;
+            outline.opacity = 0;
+            [outline addAnimation:fade forKey:@"coi.fade"];
+
+            // 1) spring the stretched icon to the exact snapped size
+            [UIView animateWithDuration:0.5 delay:0 usingSpringWithDamping:0.68 initialSpringVelocity:0.5
+                                options:UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                             animations:^{
+                img.transform = tt;
+                h.transform = CGAffineTransformIdentity;
+                h.center = CGPointMake(base.origin.x + target.width - side / 2, base.origin.y + target.height - side / 2);
+            } completion:^(BOOL fin) {
+                // 2) swap the stretched picture for the real icon of the new size (cross-fade through a snapshot)
+                UIView *snap = [img snapshotViewAfterScreenUpdates:NO];
+                if (snap) {
+                    snap.bounds = img.bounds;
+                    snap.center = img.center;
+                    snap.transform = img.transform;
+                    [iv insertSubview:snap aboveSubview:img];
+                }
+                img.transform = CGAffineTransformIdentity;
+                if (cls != startCls) ResizeIconView(iv, cls);
+                [UIView animateWithDuration:0.3 delay:0.05
+                                    options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction
+                                 animations:^{ snap.alpha = 0; }
+                                 completion:^(BOOL f2) {
+                    [snap removeFromSuperview];
+                    [outline removeFromSuperlayer];
+                    sv.scrollEnabled = svWas;
+                    gDragView = nil;
+                    RefreshIconViews(iv);
+                }];
+            }];
+        } break;
+
+        default: break;
+    }
+}
+
+static void UpdateHandle(UIView *iv) {
+    COIHandle *h = (COIHandle *)[iv viewWithTag:kHandleTag];
+    id icon = [(SBIconView *)iv icon];
+    BOOL ok = gResizeActive && gEditing && icon &&
+              ([icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")] ||
+               [icon isKindOfClass:NSClassFromString(@"SBFolderIcon")]);
+    UIView *lv = ok ? COIListViewOf(iv) : nil;
+    if (ok) {
+        if (!lv || [NSStringFromClass([lv class]) containsString:@"Dock"]) {
+            ok = NO;
+        } else {
+            id folder = Call0(Call0(lv, @"model"), @"folder");
+            if (folder && ![NSStringFromClass([folder class]) containsString:@"Root"]) ok = NO;
+        }
+    }
+    if (!ok) { if (h && !h.hidden && gDragView != iv) h.hidden = YES; return; }
+
+    UIView *img = [(SBIconView *)iv iconImageView];
+    if (![img isKindOfClass:[UIView class]]) return;
+    if (gDragView == iv) return;                       // the drag moves the handle itself
+    if (!h) {
+        h = [[COIHandle alloc] initWithFrame:CGRectMake(0, 0, 36, 36)];
+        h.tag = kHandleTag;
+        h.iconView = iv;
+        h.hidden = YES;
+        [iv addSubview:h];
+    }
+    CGRect f = [iv convertRect:img.bounds fromView:img];
+    CGFloat R = COITileRadius(f.size);
+    CGFloat side = MIN(MAX(36.0, R + 14.0), 56.0);
+    h.bounds = CGRectMake(0, 0, side, side);
+    h.center = CGPointMake(CGRectGetMaxX(f) - side / 2, CGRectGetMaxY(f) - side / 2);
+    h.tileRadius = R;
+    [h redrawArc];
+    if (h.hidden) {
+        h.hidden = NO;
+        h.alpha = 0;
+        h.transform = CGAffineTransformMakeScale(0.4, 0.4);
+        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.65 initialSpringVelocity:0.6
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ h.alpha = 1; h.transform = CGAffineTransformIdentity; } completion:nil];
+    }
+    if (iv.subviews.lastObject != h) [iv bringSubviewToFront:h];
+}
+
+#pragma mark long-press menu
+
+static NSArray *AddSizeItems(id iconView, NSArray *base) {
+    if (!gResizeActive) return base;
+    id icon = [(SBIconView *)iconView icon];
+    if (![icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")]) return base;
+    Class itemClass = NSClassFromString(@"SBSApplicationShortcutItem");
+    if (!itemClass) return base;
+    NSUInteger cur = UIntCall(icon, @selector(gridSizeClass));
+    NSArray *titles = @[@"Размер: обычный", @"Размер: широкая 2×1", @"Размер: высокая 1×2", @"Размер: большая 2×2"];
+    NSMutableArray *out = [NSMutableArray arrayWithArray:base ?: @[]];
+    for (NSUInteger k = 1; k <= 4; k++) {
+        if (k == cur) continue;
+        SBSApplicationShortcutItem *it = [[itemClass alloc] init];
+        if ([it respondsToSelector:@selector(setType:)]) [it setType:[NSString stringWithFormat:@"com.coloros.size.%lu", (unsigned long)k]];
+        if ([it respondsToSelector:@selector(setLocalizedTitle:)]) [it setLocalizedTitle:titles[k - 1]];
+        [out addObject:it];
+    }
+    return out;
+}
+
+static BOOL HandleSizeItem(id iconView, id item) {
+    if (!gResizeActive || ![item respondsToSelector:@selector(type)]) return NO;
+    NSString *t = [(SBSApplicationShortcutItem *)item type];
+    if (![t isKindOfClass:[NSString class]] || ![t hasPrefix:@"com.coloros.size."]) return NO;
+    NSUInteger cls = (NSUInteger)[[t substringFromIndex:17] integerValue];
+    ResizeIconView((UIView *)iconView, cls);
+    return YES;
+}
+
+#pragma mark hook groups
+
+%group HookSizes
+%hook SBIconListGridLayout
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (!CustomClass(cls)) return %orig;
+    return CustomInfo(cls, %orig(1), %orig(2));
+}
+%end
+%hook SBIconListGridLayoutConfiguration
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
+- (void)setIconGridSizeClassSizes:(SBHIconGridSizeClassSizes)s { %orig(CustomizeSizes(s)); }
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (!CustomClass(cls)) return %orig;
+    return CustomInfo(cls, %orig(1), %orig(2));
+}
+%end
+%hook SBIconListModel
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
+- (SBHIconGridSize)gridSizeForGridSizeClass:(NSUInteger)cls {
+    SBHIconGridSize o = %orig;
+    return CustomClass(cls) ? CustomizeSize(cls, o) : o;
+}
+- (id)initWithFolder:(id)f gridSize:(SBHIconGridSize)g gridSizeClassSizes:(SBHIconGridSizeClassSizes)s {
+    return %orig(f, g, CustomizeSizes(s));
+}
+- (id)initWithUniqueIdentifier:(id)u folder:(id)f gridSize:(SBHIconGridSize)g gridSizeClassSizes:(SBHIconGridSizeClassSizes)s {
+    return %orig(u, f, g, CustomizeSizes(s));
+}
+- (NSUInteger)allowedGridSizeClasses {
+    NSUInteger m = %orig;
+    id f = Call0(self, @"folder");
+    if (gBaseBit && f && [NSStringFromClass([f class]) containsString:@"RootFolder"])
+        m |= (gBaseBit << 1) | (gBaseBit << 2) | (gBaseBit << 3);
+    return m;
+}
+%end
+%hook SBFolder
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
+- (id)initWithUniqueIdentifier:(id)u displayName:(id)n maxListCount:(NSUInteger)m listGridSize:(SBHIconGridSize)g iconGridSizeClassSizes:(SBHIconGridSizeClassSizes)s {
+    return %orig(u, n, m, g, CustomizeSizes(s));
+}
+- (id)initWithDisplayName:(id)n maxListCount:(NSUInteger)m listGridSize:(SBHIconGridSize)g iconGridSizeClassSizes:(SBHIconGridSizeClassSizes)s {
+    return %orig(n, m, g, CustomizeSizes(s));
+}
+%end
+%hook SBHIconManager
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
+- (SBHIconGridSizeClassSizes)gridSizeClassSizesForIconModel:(id)m { return CustomizeSizes(%orig); }
+- (SBHIconGridSizeClassAreas)iconGridSizeClassAreas {
+    SBHIconGridSizeClassAreas a = %orig;
+    if (gResizeActive && a.areas[0] == 1) { a.areas[1] = 2; a.areas[2] = 2; a.areas[3] = 4; }
+    return a;
+}
+%end
+%hook SBIconListView
+- (SBHIconGridSize)iconGridSizeForClass:(NSUInteger)cls {
+    SBHIconGridSize o = %orig;
+    return CustomClass(cls) ? CustomizeSize(cls, o) : o;
+}
+- (NSUInteger)iconGridSizeClassForIconGridSize:(SBHIconGridSize)g {
+    if (gResizeActive) {
+        if (g.columns == 1 && g.rows == 1) return 1;
+        if (g.columns == 2 && g.rows == 1) return 2;
+        if (g.columns == 1 && g.rows == 2) return 3;
+        if (g.columns == 2 && g.rows == 2) return 4;
+    }
+    return %orig;
+}
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (!CustomClass(cls)) return %orig;
+    return CustomInfo(cls, %orig(1), %orig(2));
+}
+- (CGSize)iconImageSizeForGridSizeClass:(NSUInteger)cls {
+    if (!CustomClass(cls)) return %orig;
+    SBIconImageInfo a = { %orig(1), 1.0, 0.0 }, b = { %orig(2), 1.0, 0.0 };
+    return CustomInfo(cls, a, b).size;
+}
+%end
+%end
+
+%group HookSupport
+%hook SBApplicationIcon
+- (NSUInteger)supportedGridSizeClasses { return ExtendSupported(self, %orig); }
+- (BOOL)isGridSizeClassAllowed:(NSUInteger)cls { BOOL r = %orig; return r || CustomClass(cls); }
+%end
+%hook SBFolderIcon
+- (NSUInteger)supportedGridSizeClasses { return ExtendSupported(self, %orig); }
+- (BOOL)isGridSizeClassAllowed:(NSUInteger)cls { BOOL r = %orig; return r || CustomClass(cls); }
+%end
+%end
+
+// Android-style folder: 3 apps in a wide/tall folder, 9 in a big one.
+%group HookFolderMini
+%hook SBFolderIconImageView
+- (CGSize)_interiorGridSize {
+    CGSize o = %orig;
+    CGSize b = ((UIView *)self).bounds.size;
+    if (b.width < 1 || b.height < 1) return o;
+    CGFloat ar = b.width / b.height;
+    if (ar > 1.6) return CGSizeMake(3, 1);
+    if (ar < 0.625) return CGSizeMake(1, 3);
+    return o;
+}
+%end
+%end
+
+%group HookHandle
+%hook SBIconView
+- (void)layoutSubviews {
+    %orig;
+    UpdateHandle((UIView *)self);
+}
+%end
+%end
+
+%group HookMenu
+%hook SBHIconManager
+- (NSArray *)iconView:(id)iv applicationShortcutItemsWithProposedItems:(NSArray *)items {
+    return AddSizeItems(iv, %orig);
+}
+- (BOOL)iconView:(id)iv shouldActivateApplicationShortcutItem:(id)item atIndex:(NSUInteger)idx {
+    if (HandleSizeItem(iv, item)) return NO;
+    return %orig;
+}
+%end
+%end
+
 #pragma mark - diagnostics
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.1.5 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.3.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -456,6 +1246,8 @@ static void DumpDiagnostics(void) {
     [o appendFormat:@"prefs: enabled=%d usePack=%d restyleOthers=%d style=%@ glyphScale=%.2f\n",
         gEnabled, gUsePack, gRestyleOthers, gStyle, gGlyphScale];
     [o appendFormat:@"hook installed: %d, hook calls so far: %d\n", gHookInstalled, gCalls];
+    [o appendFormat:@"resizeEnabled=%d resizeActive=%d guardTripped=%d baseBit=%lu\n",
+        gResizeEnabled, gResizeActive, gGuardTripped, (unsigned long)gBaseBit];
     @synchronized ([NSObject class]) {
         [o appendFormat:@"first calls:\n%@\n", [gCallLog componentsJoinedByString:@"\n"] ?: @"(none)"];
     }
@@ -539,6 +1331,27 @@ static void DumpProbe(void) {
     NSLog(@"[ColorOSIcons] loaded, bundled pack: %@", base ?: @"NOT FOUND");
     loadPrefs();
 
+    // Crash guard: if the previous start did not reach a stable state, switch the risky features off.
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL tripped = [fm fileExistsAtPath:kDisabled];
+    if (gResizeEnabled && !tripped && [fm fileExistsAtPath:kMarker]) {
+        [@"previous start did not finish" writeToFile:kDisabled atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        tripped = YES;
+    }
+    gGuardTripped = tripped;
+    gResizeActive = gResizeEnabled && !tripped;
+    if (gResizeActive) {
+        [@"1" writeToFile:kMarker atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            [[NSFileManager defaultManager] removeItemAtPath:kMarker error:nil];
+        });
+    }
+    // One-time backup of the home screen layout.
+    NSString *bk = [kDebugDir stringByAppendingString:@"/IconState.backup.plist"];
+    if (![fm fileExistsAtPath:bk])
+        [fm copyItemAtPath:@"/var/mobile/Library/SpringBoard/IconState.plist" toPath:bk error:nil];
+
     Class ic = NSClassFromString(@"SBApplicationIcon");
     gHookInstalled = (ic != nil);
     if ([ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)])   { %init(HookGenerate); }
@@ -546,9 +1359,17 @@ static void DumpProbe(void) {
     if ([ic instancesRespondToSelector:@selector(unmaskedIconImageWithInfo:)])   { %init(HookUnmasked); }
     if (NSClassFromString(@"SBIconImageView")) { %init(HookImageView); }
     if (NSClassFromString(@"SBRootFolderController")) { %init(HookEditing); }
+    if (gResizeActive) {
+        if (NSClassFromString(@"SBIconListModel") && NSClassFromString(@"SBIconListView")) { %init(HookSizes); }
+        %init(HookSupport);
+        if (NSClassFromString(@"SBFolderIconImageView")) { %init(HookFolderMini); }
+        if (NSClassFromString(@"SBIconView")) { %init(HookHandle); }
+        if (NSClassFromString(@"SBHIconManager")) { %init(HookMenu); }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ ReapplySizes(); });
+    }
+    if (NSClassFromString(@"SBIconView") && NSClassFromString(@"SBHIconManager")) { %init(HookFolderLaunch); }
     NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpProbe(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
 
     int t1, t2;
