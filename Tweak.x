@@ -1274,54 +1274,6 @@ static void DumpDiagnostics(void) {
           encoding:NSUTF8StringEncoding error:nil];
 }
 
-static void DumpProbe(void) {
-    NSArray *names = @[@"SBIcon", @"SBFolderIcon", @"SBWidgetIcon", @"SBHWidgetIcon", @"SBIconView",
-        @"SBFolderIconView", @"SBFolderIconImageView", @"SBIconListView", @"SBIconListModel",
-        @"SBIconListGridLayout", @"SBIconListGridLayoutConfiguration", @"SBHIconManager", @"SBIconController",
-        @"SBHIconGridSizeClass", @"SBFolder", @"SBFolderSettings"];
-    NSArray *keys = @[@"gridsize", @"sizeclass", @"supportedgrid", @"resiz", @"iconsize", @"miniicon",
-        @"minicell", @"layoutforicon", @"spanning", @"iconlayout", @"gridcell", @"foldericonview", @"iconviewfor",
-        @"launch", @"tapped", @"touchupinside", @"iconview:"];
-    NSMutableString *o = [NSMutableString stringWithFormat:@"probe iOS %@\n", [UIDevice currentDevice].systemVersion];
-    for (NSString *n in names) {
-        Class c = NSClassFromString(n);
-        if (!c) { [o appendFormat:@"\n[%@] NOT FOUND\n", n]; continue; }
-        [o appendFormat:@"\n[%@] super=%@\n", n, class_getSuperclass(c)];
-        for (Class k = c; k && k != [NSObject class] && k != [UIView class] && k != [UIResponder class]
-                          && k != [UIViewController class]; k = class_getSuperclass(k)) {
-            unsigned cnt = 0;
-            Method *ms = class_copyMethodList(k, &cnt);
-            for (unsigned i = 0; i < cnt; i++) {
-                NSString *sel = NSStringFromSelector(method_getName(ms[i]));
-                NSString *low = sel.lowercaseString;
-                for (NSString *key in keys) {
-                    if ([low containsString:key]) {
-                        [o appendFormat:@" %@ %@ %s\n", NSStringFromClass(k), sel, method_getTypeEncoding(ms[i])];
-                        break;
-                    }
-                }
-            }
-            free(ms);
-        }
-    }
-    // Many small files (<3 KB each): long text gets cut when pasted into a chat.
-    NSFileManager *fm = [NSFileManager defaultManager];
-    [fm createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSMutableString *cur = [NSMutableString string];
-    int idx = 1;
-    for (NSString *ln in [o componentsSeparatedByString:@"\n"]) {
-        if (cur.length && cur.length + ln.length + 1 > 3000) {
-            [cur writeToFile:[NSString stringWithFormat:@"%@/probe_%d.txt", kDebugDir, idx++] atomically:YES
-                    encoding:NSUTF8StringEncoding error:nil];
-            cur = [NSMutableString string];
-        }
-        [cur appendFormat:@"%@\n", ln];
-    }
-    [cur writeToFile:[NSString stringWithFormat:@"%@/probe_%d.txt", kDebugDir, idx] atomically:YES
-            encoding:NSUTF8StringEncoding error:nil];
-    NSLog(@"[ColorOSIcons] probe written: %d files", idx);
-}
-
 #pragma mark - ctor
 
 %ctor {
