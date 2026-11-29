@@ -144,7 +144,7 @@
 			<key>label</key>
 			<string>Размер иконки</string>
 			<key>footerText</key>
-			<string>Меняет размер самой иконки на экране. Подпись и сетка не двигаются. После изменения нажми «Применить».</string>
+			<string>Меняет размер всех иконок и папок на экране (сетка подстроится). После изменения нажми «Применить».</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -193,6 +193,14 @@
 			<string>PSGroupCell</string>
 			<key>footerText</key>
 			<string>Если после включения размеров SpringBoard упал, твик сам отключает эту функцию. Нажми, чтобы включить снова, затем примени респринг.</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>label</key>
+			<string>Состояние размеров</string>
+			<key>get</key>
+			<string>guardStatus:</string>
 		</dict>
 		<dict>
 			<key>cell</key>

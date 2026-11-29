@@ -1,4 +1,4 @@
-// ColorOSIcons v0.3.0
+// ColorOSIcons v0.3.1
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -18,6 +18,10 @@
 #import <notify.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
+#import <execinfo.h>
+#import <signal.h>
+#import <fcntl.h>
+#import <unistd.h>
 
 typedef struct {
     CGSize size;
@@ -33,12 +37,6 @@ typedef struct {
 @interface SBIconView : UIView
 - (id)icon;
 - (id)iconImageView;
-@end
-
-@interface SBSApplicationShortcutItem : NSObject
-- (void)setType:(NSString *)t;
-- (NSString *)type;
-- (void)setLocalizedTitle:(NSString *)t;
 @end
 
 typedef struct { unsigned short columns; unsigned short rows; } SBHIconGridSize;
@@ -457,21 +455,6 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
 %end
 %end
 
-@interface SBIconImageView : UIView
-@end
-
-// "Icon size": scales the icon artwork only (label and grid stay where they are).
-%group HookImageView
-%hook SBIconImageView
-- (void)layoutSubviews {
-    %orig;
-    CGFloat sc = gEnabled ? gIconScale : 1.0;
-    ((UIView *)self).layer.sublayerTransform =
-        (fabs(sc - 1.0) < 0.01) ? CATransform3DIdentity : CATransform3DMakeScale(sc, sc, 1);
-}
-%end
-%end
-
 #pragma mark - quick panel (shown while the home screen is in edit mode)
 
 static void RespringNow(void) {
@@ -714,6 +697,56 @@ static SBIconImageInfo CustomInfo(NSUInteger cls, SBIconImageInfo n1, SBIconImag
     }
     return r;
 }
+
+// "Icon size": scales the icon image info that SpringBoard hands to every icon view,
+// so apps and folders change together and the grid adapts.
+static __thread int gInfoDepth = 0;
+
+static SBIconImageInfo COIFinalInfo(NSUInteger cls, SBIconImageInfo n1, SBIconImageInfo n2, SBIconImageInfo nc) {
+    SBIconImageInfo r = CustomClass(cls) ? CustomInfo(cls, n1, n2) : nc;
+    if (gEnabled && fabs(gIconScale - 1.0) > 0.01) {
+        r.size = CGSizeMake(r.size.width * gIconScale, r.size.height * gIconScale);
+        r.continuousCornerRadius *= gIconScale;
+    }
+    return r;
+}
+
+%group HookInfo
+%hook SBIconListGridLayoutConfiguration
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (gInfoDepth > 0) return %orig;
+    gInfoDepth++;
+    SBIconImageInfo n1 = %orig(1), n2 = %orig(2), nc = %orig(cls);
+    gInfoDepth--;
+    return COIFinalInfo(cls, n1, n2, nc);
+}
+%end
+%hook SBIconListGridLayout
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (gInfoDepth > 0) return %orig;
+    gInfoDepth++;
+    SBIconImageInfo n1 = %orig(1), n2 = %orig(2), nc = %orig(cls);
+    gInfoDepth--;
+    return COIFinalInfo(cls, n1, n2, nc);
+}
+%end
+%hook SBIconListView
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (gInfoDepth > 0) return %orig;
+    gInfoDepth++;
+    SBIconImageInfo n1 = %orig(1), n2 = %orig(2), nc = %orig(cls);
+    gInfoDepth--;
+    return COIFinalInfo(cls, n1, n2, nc);
+}
+- (CGSize)iconImageSizeForGridSizeClass:(NSUInteger)cls {
+    if (gInfoDepth > 0) return %orig;
+    gInfoDepth++;
+    SBIconImageInfo n1 = { %orig(1), 1.0, 0.0 }, n2 = { %orig(2), 1.0, 0.0 }, nc = { %orig(cls), 1.0, 0.0 };
+    gInfoDepth--;
+    return COIFinalInfo(cls, n1, n2, nc).size;
+}
+%end
+%end
 
 static NSUInteger ExtendSupported(id icon, NSUInteger m) {
     if (!gResizeActive) return m;
@@ -1075,53 +1108,15 @@ static void UpdateHandle(UIView *iv) {
     if (iv.subviews.lastObject != h) [iv bringSubviewToFront:h];
 }
 
-#pragma mark long-press menu
-
-static NSArray *AddSizeItems(id iconView, NSArray *base) {
-    if (!gResizeActive) return base;
-    id icon = [(SBIconView *)iconView icon];
-    if (![icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")]) return base;
-    Class itemClass = NSClassFromString(@"SBSApplicationShortcutItem");
-    if (!itemClass) return base;
-    NSUInteger cur = UIntCall(icon, @selector(gridSizeClass));
-    NSArray *titles = @[@"Размер: обычный", @"Размер: широкая 2×1", @"Размер: высокая 1×2", @"Размер: большая 2×2"];
-    NSMutableArray *out = [NSMutableArray arrayWithArray:base ?: @[]];
-    for (NSUInteger k = 1; k <= 4; k++) {
-        if (k == cur) continue;
-        SBSApplicationShortcutItem *it = [[itemClass alloc] init];
-        if ([it respondsToSelector:@selector(setType:)]) [it setType:[NSString stringWithFormat:@"com.coloros.size.%lu", (unsigned long)k]];
-        if ([it respondsToSelector:@selector(setLocalizedTitle:)]) [it setLocalizedTitle:titles[k - 1]];
-        [out addObject:it];
-    }
-    return out;
-}
-
-static BOOL HandleSizeItem(id iconView, id item) {
-    if (!gResizeActive || ![item respondsToSelector:@selector(type)]) return NO;
-    NSString *t = [(SBSApplicationShortcutItem *)item type];
-    if (![t isKindOfClass:[NSString class]] || ![t hasPrefix:@"com.coloros.size."]) return NO;
-    NSUInteger cls = (NSUInteger)[[t substringFromIndex:17] integerValue];
-    ResizeIconView((UIView *)iconView, cls);
-    return YES;
-}
-
 #pragma mark hook groups
 
 %group HookSizes
 %hook SBIconListGridLayout
 - (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
-- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
-    if (!CustomClass(cls)) return %orig;
-    return CustomInfo(cls, %orig(1), %orig(2));
-}
 %end
 %hook SBIconListGridLayoutConfiguration
 - (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
 - (void)setIconGridSizeClassSizes:(SBHIconGridSizeClassSizes)s { %orig(CustomizeSizes(s)); }
-- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
-    if (!CustomClass(cls)) return %orig;
-    return CustomInfo(cls, %orig(1), %orig(2));
-}
 %end
 %hook SBIconListModel
 - (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return CustomizeSizes(%orig); }
@@ -1175,15 +1170,6 @@ static BOOL HandleSizeItem(id iconView, id item) {
     }
     return %orig;
 }
-- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
-    if (!CustomClass(cls)) return %orig;
-    return CustomInfo(cls, %orig(1), %orig(2));
-}
-- (CGSize)iconImageSizeForGridSizeClass:(NSUInteger)cls {
-    if (!CustomClass(cls)) return %orig;
-    SBIconImageInfo a = { %orig(1), 1.0, 0.0 }, b = { %orig(2), 1.0, 0.0 };
-    return CustomInfo(cls, a, b).size;
-}
 %end
 %end
 
@@ -1222,23 +1208,11 @@ static BOOL HandleSizeItem(id iconView, id item) {
 %end
 %end
 
-%group HookMenu
-%hook SBHIconManager
-- (NSArray *)iconView:(id)iv applicationShortcutItemsWithProposedItems:(NSArray *)items {
-    return AddSizeItems(iv, %orig);
-}
-- (BOOL)iconView:(id)iv shouldActivateApplicationShortcutItem:(id)item atIndex:(NSUInteger)idx {
-    if (HandleSizeItem(iv, item)) return NO;
-    return %orig;
-}
-%end
-%end
-
 #pragma mark - diagnostics
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.3.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.3.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1274,6 +1248,56 @@ static void DumpDiagnostics(void) {
           encoding:NSUTF8StringEncoding error:nil];
 }
 
+#pragma mark - crash log
+
+static int gCrashFD = -1;
+static char gCrashHeader[96];
+
+static void COISignalHandler(int sig) {
+    if (gCrashFD >= 0) {
+        write(gCrashFD, gCrashHeader, strlen(gCrashHeader));
+        void *fr[64];
+        int n = backtrace(fr, 64);
+        backtrace_symbols_fd(fr, n, gCrashFD);
+        fsync(gCrashFD);
+    }
+    signal(sig, SIG_DFL);
+    raise(sig);
+}
+
+static NSUncaughtExceptionHandler *gPrevExc = NULL;
+static void COIExceptionHandler(NSException *e) {
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%s exception %@: %@\n%@\n", gCrashHeader,
+        e.name, e.reason, [e.callStackSymbols componentsJoinedByString:@"\n"]];
+    @synchronized ([NSObject class]) {
+        [s appendFormat:@"calls: %@\n", [gCallLog componentsJoinedByString:@" | "] ?: @""];
+    }
+    if (gCrashFD >= 0) { write(gCrashFD, s.UTF8String, strlen(s.UTF8String)); fsync(gCrashFD); }
+    if (gPrevExc) gPrevExc(e);
+}
+
+// Moves the previous run's crash log aside. YES if that crash went through this tweak.
+static BOOL COIRotateCrashLog(void) {
+    NSString *cur = [kDebugDir stringByAppendingString:@"/crash.txt"];
+    NSString *saved = [kDebugDir stringByAppendingString:@"/crash_saved.txt"];
+    NSData *d = [NSData dataWithContentsOfFile:cur];
+    if (d.length == 0) return NO;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    [fm removeItemAtPath:saved error:nil];
+    [fm moveItemAtPath:cur toPath:saved error:nil];
+    NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    return s && [s rangeOfString:@"ColorOSIcons.dylib"].location != NSNotFound;
+}
+
+static void COIInstallCrashLog(void) {
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.3.1 ===\n", gResizeActive ? 1 : 0);
+    gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
+    int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
+    for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
+    gPrevExc = NSGetUncaughtExceptionHandler();
+    NSSetUncaughtExceptionHandler(&COIExceptionHandler);
+}
+
 #pragma mark - ctor
 
 %ctor {
@@ -1286,13 +1310,19 @@ static void DumpDiagnostics(void) {
     // Crash guard: if the previous start did not reach a stable state, switch the risky features off.
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
+    BOOL crashedUs = COIRotateCrashLog();
     BOOL tripped = [fm fileExistsAtPath:kDisabled];
+    if (gResizeEnabled && !tripped && crashedUs) {
+        [@"crash inside ColorOSIcons, see crash_saved.txt" writeToFile:kDisabled atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        tripped = YES;
+    }
     if (gResizeEnabled && !tripped && [fm fileExistsAtPath:kMarker]) {
         [@"previous start did not finish" writeToFile:kDisabled atomically:YES encoding:NSUTF8StringEncoding error:nil];
         tripped = YES;
     }
     gGuardTripped = tripped;
     gResizeActive = gResizeEnabled && !tripped;
+    COIInstallCrashLog();
     if (gResizeActive) {
         [@"1" writeToFile:kMarker atomically:YES encoding:NSUTF8StringEncoding error:nil];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
@@ -1309,14 +1339,15 @@ static void DumpDiagnostics(void) {
     if ([ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)])   { %init(HookGenerate); }
     if ([ic instancesRespondToSelector:@selector(iconImageWithInfo:)])           { %init(HookIconImage); }
     if ([ic instancesRespondToSelector:@selector(unmaskedIconImageWithInfo:)])   { %init(HookUnmasked); }
-    if (NSClassFromString(@"SBIconImageView")) { %init(HookImageView); }
+    if (gResizeActive || (gEnabled && fabs(gIconScale - 1.0) > 0.01)) {
+        if (NSClassFromString(@"SBIconListView")) { %init(HookInfo); }
+    }
     if (NSClassFromString(@"SBRootFolderController")) { %init(HookEditing); }
     if (gResizeActive) {
         if (NSClassFromString(@"SBIconListModel") && NSClassFromString(@"SBIconListView")) { %init(HookSizes); }
         %init(HookSupport);
         if (NSClassFromString(@"SBFolderIconImageView")) { %init(HookFolderMini); }
         if (NSClassFromString(@"SBIconView")) { %init(HookHandle); }
-        if (NSClassFromString(@"SBHIconManager")) { %init(HookMenu); }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 7 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ ReapplySizes(); });
     }
     if (NSClassFromString(@"SBIconView") && NSClassFromString(@"SBHIconManager")) { %init(HookFolderLaunch); }

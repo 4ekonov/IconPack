@@ -17,10 +17,16 @@
     notify_post("com.coloros.icons/respring");
 }
 
+- (id)guardStatus:(PSSpecifier *)spec {
+    BOOL off = [[NSFileManager defaultManager] fileExistsAtPath:@"/var/mobile/Library/ColorOSIcons/.disabled"];
+    return off ? @"отключены (был вылет)" : @"включены";
+}
+
 - (void)resetGuard {
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm removeItemAtPath:@"/var/mobile/Library/ColorOSIcons/.disabled" error:nil];
     [fm removeItemAtPath:@"/var/mobile/Library/ColorOSIcons/.starting" error:nil];
+    [self reloadSpecifiers];
 }
 
 @end
