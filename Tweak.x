@@ -1,4 +1,4 @@
-// ColorOSIcons v0.4.2
+// ColorOSIcons v0.4.3
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -63,6 +63,7 @@ typedef struct { SBHIconGridSize sizes[5]; } SBHIconGridSizeClassSizes;   // def
 typedef struct { unsigned int areas[5]; } SBHIconGridSizeClassAreas;
 
 static void RefreshIconViews(UIView *root);
+static NSUInteger COIClassOfIcon(id icon);
 
 @interface SpringBoard : UIApplication
 - (void)_relaunchSpringBoardNow;
@@ -141,12 +142,18 @@ static CGPathRef CreateIconPath(CGSize size, CGFloat hintRadius) {
     CGMutablePathRef path = CGPathCreateMutable();
     const int N = 360;
     const CGFloat n = 5.0;
-    CGFloat a = size.width / 2, b = size.height / 2;
+    // Wide / tall icons keep the corners of a normal icon: build the square shape, then stretch it by
+    // moving the far half (so the corners stay round instead of turning into an oval).
+    CGFloat sd = MIN(size.width, size.height);
+    CGFloat a = sd / 2, b = sd / 2;
+    CGFloat extraX = size.width - sd, extraY = size.height - sd;
     for (int i = 0; i <= N; i++) {
         CGFloat t = 2 * M_PI * i / N;
         CGFloat c = cos(t), s = sin(t);
         CGFloat x = a + a * copysign(pow(fabs(c), 2.0 / n), c);
         CGFloat y = b + b * copysign(pow(fabs(s), 2.0 / n), s);
+        if (x > a + 0.01) x += extraX;
+        if (y > b + 0.01) y += extraY;
         if (i == 0) CGPathMoveToPoint(path, NULL, x, y); else CGPathAddLineToPoint(path, NULL, x, y);
     }
     CGPathCloseSubpath(path);
@@ -657,6 +664,9 @@ static BOOL TryLaunchFromFolderIcon(id iconViewObj) {
         id icon = [(SBIconView *)iv icon];
         Class folderIconClass = NSClassFromString(@"SBFolderIcon");
         if (!folderIconClass || ![icon isKindOfClass:folderIconClass]) return NO;
+        // only a stretched folder shows launchable apps; a normal 1x1 folder just opens
+        NSUInteger fcls = gOverlay ? COIClassOfIcon(icon) : UIntCall(icon, @selector(gridSizeClass));
+        if (fcls <= 1) return NO;
 
         UIView *img = COIImg(iv);
         SEL fSel = @selector(frameForMiniIconAtIndex:);
@@ -915,6 +925,8 @@ static const void *kRectKey = &kRectKey;      // NSValue: image rect inside the 
 static const void *kLabelKey = &kLabelKey;    // NSNumber: label center y inside the icon view
 static const void *kHidKey = &kHidKey;        // NSNumber: we hid the native image
 static const void *kGeoKey = &kGeoKey;
+static const void *kIconKey = &kIconKey;      // NSValue (non-retained) of the icon the state belongs to
+static const void *kCellKey = &kCellKey;      // NSValue: native cell size to go back to
 
 static NSDictionary *gSizeMap = nil;
 static void COIReloadSizes(void) {
@@ -1003,10 +1015,12 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
     UIView *ref = nil;
     for (UIView *v in mov) {
         if (objc_getAssociatedObject(v, kSpanKey)) continue;
-        if (!ref) ref = v;
         [xs addObject:@(v.center.x)];
         [ys addObject:@(v.center.y)];
     }
+    // the smallest icon view is certainly a normal one (stale enlarged views are never smaller)
+    for (UIView *v in mov)
+        if (!ref || v.bounds.size.width * v.bounds.size.height < ref.bounds.size.width * ref.bounds.size.height) ref = v;
     NSArray *cx = COICluster(xs, 4), *cy = COICluster(ys, 4);
     if (!ref || cx.count < 2) { gWhy = "measure: <2 columns visible yet"; return cached; }
     COIGeo *g = [COIGeo new];
@@ -1029,9 +1043,10 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
     }
     UIView *img = COIImg(ref);
     if (![img isKindOfClass:[UIView class]]) { gWhy = "measure: no image view"; return cached; }
+    if (objc_getAssociatedObject(ref, kSpanKey)) { gWhy = "measure: no normal icon"; return cached; }
     g.iw = img.bounds.size.width;
     g.ih = img.bounds.size.height;
-    g.ix = img.center.x - g.iw / 2;
+    g.ix = (g.cw - g.iw) / 2;
     g.iy = img.center.y - g.ih / 2;
     UIView *lab = COILabelOf(ref);
     g.labelGap = lab ? (lab.center.y - (g.iy + g.ih)) : NAN;
@@ -1139,6 +1154,20 @@ static void COIPass(UIView *lv) {
             if (last != gWhy) { last = gWhy; Note(@"overlay", [NSString stringWithFormat:@"no plan: %s", gWhy]); }
             gInPass = NO; return;
         }
+        // views that are not part of the plan (other lists, reused views) must not stay enlarged
+        {
+            NSMutableSet *inPlan = [NSMutableSet set];
+            for (COIPlace *p in plan) [inPlan addObject:[NSValue valueWithNonretainedObject:p.v]];
+            Class ivc2 = NSClassFromString(@"SBIconView");
+            for (UIView *s in lv.subviews) {
+                if (![s isKindOfClass:ivc2] || [inPlan containsObject:[NSValue valueWithNonretainedObject:s]]) continue;
+                if (!objc_getAssociatedObject(s, kSpanKey)) continue;
+                NSValue *cell = objc_getAssociatedObject(s, kCellKey);
+                if (cell) s.bounds = CGRectMake(0, 0, cell.CGSizeValue.width, cell.CGSizeValue.height);
+                objc_setAssociatedObject(s, kSpanKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                [s setNeedsLayout];
+            }
+        }
         for (COIPlace *p in plan) {
             UIView *v = p.v;
             CGFloat W = g.cw + (p.w - 1) * g.px, H = g.ch + (p.h - 1) * g.py;
@@ -1150,6 +1179,8 @@ static void COIPass(UIView *lv) {
             if (p.cls > 1) {
                 CGRect r = CGRectMake(g.ix, g.iy, g.iw + (p.w - 1) * g.px, g.ih + (p.h - 1) * g.py);
                 objc_setAssociatedObject(v, kSpanKey, @(p.cls), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(v, kIconKey, [NSValue valueWithNonretainedObject:[(SBIconView *)v icon]], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                objc_setAssociatedObject(v, kCellKey, [NSValue valueWithCGSize:CGSizeMake(g.cw, g.ch)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 objc_setAssociatedObject(v, kRectKey, [NSValue valueWithCGRect:r], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 objc_setAssociatedObject(v, kLabelKey, isnan(g.labelGap) ? nil : @(CGRectGetMaxY(r) + g.labelGap),
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1189,6 +1220,16 @@ static void COIApplyView(UIView *iv) {
     if (!gOverlay) return;
     @try {
         NSNumber *cls = objc_getAssociatedObject(iv, kSpanKey);
+        if (cls) {
+            id cur = [(SBIconView *)iv icon];
+            NSValue *owner = objc_getAssociatedObject(iv, kIconKey);
+            if (!cur || owner.nonretainedObjectValue != cur || COIClassOfIcon(cur) != cls.unsignedIntegerValue) {
+                NSValue *cell = objc_getAssociatedObject(iv, kCellKey);
+                if (cell) iv.bounds = CGRectMake(0, 0, cell.CGSizeValue.width, cell.CGSizeValue.height);
+                objc_setAssociatedObject(iv, kSpanKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                cls = nil;
+            }
+        }
         UIView *img = COIImg(iv);
         if (![img isKindOfClass:[UIView class]]) return;
         UIImageView *big = (UIImageView *)[iv viewWithTag:kBigTag];
@@ -1204,6 +1245,16 @@ static void COIApplyView(UIView *iv) {
         id icon = [(SBIconView *)iv icon];
         CGFloat sc = gEnabled ? gIconScale : 1.0;
         CGAffineTransform st = fabs(sc - 1.0) < 0.01 ? CGAffineTransformIdentity : CGAffineTransformMakeScale(sc, sc);
+        if (![icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")]) {
+            // folder: the glass tile must keep normal icon corners, not stretch into an oval
+            CGFloat rad = COITileRadius(r.size);
+            for (UIView *s in img.subviews) {
+                if (fabs(s.bounds.size.width - r.size.width) > 3 || fabs(s.bounds.size.height - r.size.height) > 3) continue;
+                s.layer.cornerRadius = rad;
+                s.layer.cornerCurve = kCACornerCurveContinuous;
+                s.layer.masksToBounds = YES;
+            }
+        }
         UIImage *bi = [icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")] ? COIBigImage(icon, r.size) : nil;
         if (bi) {
             if (!big) {
@@ -1688,7 +1739,7 @@ static void UpdateHandle(UIView *iv) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.4.2 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.4.3 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1769,7 +1820,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.4.2 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.4.3 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
