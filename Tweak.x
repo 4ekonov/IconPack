@@ -1,4 +1,4 @@
-// ColorOSIcons v0.4.0
+// ColorOSIcons v0.4.1
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -73,6 +73,8 @@ static BOOL gHookInstalled = NO;
 static int gCalls = 0;
 static NSMutableArray<NSString *> *gCallLog = nil;
 static NSString *const kDebugDir = @"/var/mobile/Library/ColorOSIcons";
+static const char *volatile gStep = "start";   // last feature entered, written into crash.txt
+#define STEP(s) (gStep = (s))
 
 static void Note(NSString *bid, NSString *what) {
     @synchronized ([NSObject class]) {
@@ -495,6 +497,7 @@ static UIView *gPanel = nil;
 static BOOL gPanelCollapsed = NO;
 
 static void HidePanel(void) {
+    STEP("HidePanel");
     UIView *p = gPanel;
     gPanel = nil;
     if (!p) return;
@@ -510,6 +513,7 @@ static UILabel *PanelLabel(NSString *text, CGRect frame, CGFloat size, UIFontWei
 }
 
 static void ShowPanel(UIViewController *vc) {
+    STEP("ShowPanel");
     if (gPanel) { [gPanel removeFromSuperview]; gPanel = nil; }
     UIView *host = vc.view;
     if (!host || host.bounds.size.width < 100) return;
@@ -598,6 +602,7 @@ static void ShowPanel(UIViewController *vc) {
 %group HookEditing
 %hook SBRootFolderController
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated {
+    STEP("RootFolderController setEditing");
     %orig;
     gEditing = editing;
     if (gResizeActive) {
@@ -675,12 +680,14 @@ static BOOL TryLaunchFromFolderIcon(id iconViewObj) {
 %hook SBIconView
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     UITouch *t = touches.anyObject;
+    STEP("touchesBegan");
     if (t) { gTouchView = (UIView *)self; gTouchPoint = [t locationInView:(UIView *)self]; }
     %orig;
 }
 %end
 %hook SBHIconManager
 - (void)iconTapped:(id)iconView {
+    STEP("iconTapped");
     if (gEnabled && gFolderLaunch && TryLaunchFromFolderIcon(iconView)) return;
     %orig;
 }
@@ -927,6 +934,7 @@ static NSUInteger COIClassOfIcon(id icon) {
 @implementation COIPlace @end
 
 static BOOL COIIsRootPage(UIView *lv) {
+    STEP("IsRootPage");
     if (!lv || [NSStringFromClass([lv class]) containsString:@"Dock"]) return NO;
     id folder = Call0(Call0(lv, @"model"), @"folder");
     if (folder && ![NSStringFromClass([folder class]) containsString:@"Root"]) return NO;
@@ -1019,6 +1027,7 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
 // Packs every app / folder of the page in model order into the first free cells, widgets are obstacles.
 // Returns nil when the page has no room (or geometry is unknown).
 static NSArray<COIPlace *> *COIPlan(UIView *lv, COIGeo **outGeo) {
+    STEP("COIPlan");
     Class ivc = NSClassFromString(@"SBIconView"), ac = NSClassFromString(@"SBApplicationIcon"),
           fc = NSClassFromString(@"SBFolderIcon");
     NSMutableArray<UIView *> *mov = [NSMutableArray array], *obs = [NSMutableArray array];
@@ -1099,6 +1108,7 @@ static NSArray<COIPlace *> *COIPlan(UIView *lv, COIGeo **outGeo) {
 static BOOL gInPass = NO;
 
 static void COIPass(UIView *lv) {
+    STEP("COIPass");
     if (!gOverlay || gInPass || !lv || !COIIsRootPage(lv)) return;
     gInPass = YES;
     @try {
@@ -1131,6 +1141,7 @@ static void COIPass(UIView *lv) {
 }
 
 static UIImage *COIBigImage(id icon, CGSize size) {
+    STEP("COIBigImage");
     static NSCache *cache; static dispatch_once_t once;
     dispatch_once(&once, ^{ cache = [NSCache new]; });
     NSString *key = [NSString stringWithFormat:@"%@|%.0fx%.0f|%d|%d|%d", IconKey(icon), size.width, size.height,
@@ -1150,6 +1161,7 @@ static UIImage *COIBigImage(id icon, CGSize size) {
 
 // Called after SBIconView laid itself out: stretch the picture (and move the label) to the planned rect.
 static void COIApplyView(UIView *iv) {
+    STEP("COIApplyView");
     if (!gOverlay) return;
     @try {
         NSNumber *cls = objc_getAssociatedObject(iv, kSpanKey);
@@ -1214,6 +1226,7 @@ static void COIToast(UIView *host, NSString *text) {
 }
 
 static void COICommitSize(UIView *iv, UIView *lv, NSUInteger cls, NSUInteger startCls) {
+    STEP("COICommitSize");
     id icon = [(SBIconView *)iv icon];
     NSString *key = IconKey(icon);
     if (!key) return;
@@ -1347,6 +1360,7 @@ static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g)
 @end
 
 static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g) {
+    STEP("HandleResizeGesture");
     COIHandle *h = (COIHandle *)handle;
     UIView *iv = h.iconView;
     UIView *lv = iv ? COIListViewOf(iv) : nil;
@@ -1467,6 +1481,7 @@ static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g)
 }
 
 static void UpdateHandle(UIView *iv) {
+    STEP("UpdateHandle");
     COIHandle *h = (COIHandle *)[iv viewWithTag:kHandleTag];
     id icon = [(SBIconView *)iv icon];
     BOOL ed = gEditing;
@@ -1614,6 +1629,7 @@ static void UpdateHandle(UIView *iv) {
 %group HookFolderMini
 %hook SBFolderIconImageView
 - (CGSize)_interiorGridSize {
+    STEP("interiorGridSize");
     CGSize o = %orig;
     CGSize b = ((UIView *)self).bounds.size;
     if (b.width < 1 || b.height < 1) return o;
@@ -1629,6 +1645,7 @@ static void UpdateHandle(UIView *iv) {
 %hook SBIconView
 - (void)layoutSubviews {
     %orig;
+    STEP("IconView layoutSubviews");
     COIApplyView((UIView *)self);
     UpdateHandle((UIView *)self);
 }
@@ -1636,6 +1653,7 @@ static void UpdateHandle(UIView *iv) {
 %hook SBIconListView
 - (void)setEditing:(BOOL)e animated:(BOOL)a {
     %orig;
+    STEP("ListView setEditing");
     UIView *me = (UIView *)self;
     dispatch_async(dispatch_get_main_queue(), ^{ RefreshIconViews(me); });
 }
@@ -1646,7 +1664,7 @@ static void UpdateHandle(UIView *iv) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.4.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.4.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1690,6 +1708,7 @@ static char gCrashHeader[96];
 static void COISignalHandler(int sig) {
     if (gCrashFD >= 0) {
         write(gCrashFD, gCrashHeader, strlen(gCrashHeader));
+        { const char *st = gStep; write(gCrashFD, "last step: ", 11); if (st) write(gCrashFD, st, strlen(st)); write(gCrashFD, "\n", 1); }
         void *fr[64];
         int n = backtrace(fr, 64);
         backtrace_symbols_fd(fr, n, gCrashFD);
@@ -1701,8 +1720,8 @@ static void COISignalHandler(int sig) {
 
 static NSUncaughtExceptionHandler *gPrevExc = NULL;
 static void COIExceptionHandler(NSException *e) {
-    NSMutableString *s = [NSMutableString stringWithFormat:@"%s exception %@: %@\n%@\n", gCrashHeader,
-        e.name, e.reason, [e.callStackSymbols componentsJoinedByString:@"\n"]];
+    NSMutableString *s = [NSMutableString stringWithFormat:@"%s last step: %s\nexception %@: %@\n%@\n", gCrashHeader,
+        gStep ?: "?", e.name, e.reason, [e.callStackSymbols componentsJoinedByString:@"\n"]];
     @synchronized ([NSObject class]) {
         [s appendFormat:@"calls: %@\n", [gCallLog componentsJoinedByString:@" | "] ?: @""];
     }
@@ -1726,7 +1745,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.4.0 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.4.1 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
