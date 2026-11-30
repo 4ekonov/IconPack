@@ -1,4 +1,4 @@
-// ColorOSIcons v0.4.1
+// ColorOSIcons v0.4.2
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -36,8 +36,27 @@ typedef struct {
 
 @interface SBIconView : UIView
 - (id)icon;
-- (id)iconImageView;
 @end
+
+// SBIconView has no public iconImageView accessor on iOS 15: read the ivar, or find the subview.
+static UIView *COIImg(UIView *iv) {
+    if (!iv) return nil;
+    @try {
+        if ([iv respondsToSelector:NSSelectorFromString(@"iconImageView")]) {
+            id v = ((id (*)(id, SEL))objc_msgSend)(iv, NSSelectorFromString(@"iconImageView"));
+            if ([v isKindOfClass:[UIView class]]) return v;
+        }
+    } @catch (NSException *e) {}
+    for (NSString *k in @[@"_iconImageView", @"iconImageView"]) {
+        id v = nil;
+        @try { v = [iv valueForKey:k]; } @catch (NSException *e) { v = nil; }
+        if ([v isKindOfClass:[UIView class]]) return v;
+    }
+    Class ic = NSClassFromString(@"SBIconImageView");
+    for (UIView *s in iv.subviews)
+        if ((ic && [s isKindOfClass:ic]) || [NSStringFromClass([s class]) containsString:@"IconImageView"]) return s;
+    return nil;
+}
 
 typedef struct { unsigned short columns; unsigned short rows; } SBHIconGridSize;
 typedef struct { SBHIconGridSize sizes[5]; } SBHIconGridSizeClassSizes;   // default, small, medium, large, extraLarge
@@ -639,7 +658,7 @@ static BOOL TryLaunchFromFolderIcon(id iconViewObj) {
         Class folderIconClass = NSClassFromString(@"SBFolderIcon");
         if (!folderIconClass || ![icon isKindOfClass:folderIconClass]) return NO;
 
-        UIView *img = [(SBIconView *)iv iconImageView];
+        UIView *img = COIImg(iv);
         SEL fSel = @selector(frameForMiniIconAtIndex:);
         if (![img respondsToSelector:fSel]) { Note(@"folder", @"no frameForMiniIconAtIndex:"); return NO; }
 
@@ -933,6 +952,7 @@ static NSUInteger COIClassOfIcon(id icon) {
 @end
 @implementation COIPlace @end
 
+static const char *gWhy = "";
 static BOOL COIIsRootPage(UIView *lv) {
     STEP("IsRootPage");
     if (!lv || [NSStringFromClass([lv class]) containsString:@"Dock"]) return NO;
@@ -988,7 +1008,7 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
         [ys addObject:@(v.center.y)];
     }
     NSArray *cx = COICluster(xs, 4), *cy = COICluster(ys, 4);
-    if (!ref || cx.count < 2) return cached;
+    if (!ref || cx.count < 2) { gWhy = "measure: <2 columns visible yet"; return cached; }
     COIGeo *g = [COIGeo new];
     g.listSize = lv.bounds.size;
     g.px = COIPitch(cx);
@@ -1007,8 +1027,8 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
         CGFloat ol = CGRectGetMinX(o.frame) + g.cw / 2;
         if (ol < g.x0 - g.px * 0.5) g.x0 -= round((g.x0 - ol) / g.px) * g.px;
     }
-    UIView *img = [(SBIconView *)ref iconImageView];
-    if (![img isKindOfClass:[UIView class]]) return cached;
+    UIView *img = COIImg(ref);
+    if (![img isKindOfClass:[UIView class]]) { gWhy = "measure: no image view"; return cached; }
     g.iw = img.bounds.size.width;
     g.ih = img.bounds.size.height;
     g.ix = img.center.x - g.iw / 2;
@@ -1019,7 +1039,7 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
     NSUInteger rows = COIUInt(lv, @"iconRowsForCurrentOrientation");
     g.cols = (cols >= 2 && cols <= 12) ? (NSInteger)cols : (NSInteger)cx.count;
     g.rows = (rows >= 2 && rows <= 14) ? (NSInteger)rows : 0;
-    if (g.iw < 8 || g.ih < 8 || g.px < 20) return cached;
+    if (g.iw < 8 || g.ih < 8 || g.px < 20) { gWhy = "measure: bad numbers"; return cached; }
     objc_setAssociatedObject(lv, kGeoKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return g;
 }
@@ -1038,7 +1058,7 @@ static NSArray<COIPlace *> *COIPlan(UIView *lv, COIGeo **outGeo) {
         if ([icon isKindOfClass:ac] || [icon isKindOfClass:fc]) [mov addObject:s];
         else if (!CGRectIsEmpty(s.bounds)) [obs addObject:s];
     }
-    if (!mov.count) return nil;
+    if (!mov.count) { gWhy = "no app icons on page"; return nil; }
     COIGeo *g = COIMeasure(lv, mov, obs);
     if (!g) return nil;
     if (outGeo) *outGeo = g;
@@ -1070,7 +1090,7 @@ static NSArray<COIPlace *> *COIPlan(UIView *lv, COIGeo **outGeo) {
         for (UIView *o in obs) last = MAX(last, (NSInteger)lround((CGRectGetMaxY(o.frame) - g.ch / 2 - g.y0) / g.py));
         rows = last + 1;
     }
-    if (cols < 1 || rows < 1 || cols > 12 || rows > 14) return nil;
+    if (cols < 1 || rows < 1 || cols > 12 || rows > 14) { gWhy = "bad cols/rows"; return nil; }
     BOOL blocked[14][12];
     memset(blocked, 0, sizeof(blocked));
     for (UIView *o in obs) {
@@ -1100,7 +1120,7 @@ static NSArray<COIPlace *> *COIPlan(UIView *lv, COIGeo **outGeo) {
                 placed = YES;
             }
         }
-        if (!placed) return nil;
+        if (!placed) { gWhy = "no free cells"; return nil; }
     }
     return out;
 }
@@ -1114,7 +1134,11 @@ static void COIPass(UIView *lv) {
     @try {
         COIGeo *g = nil;
         NSArray<COIPlace *> *plan = COIPlan(lv, &g);
-        if (!plan || !g) { Note(@"overlay", @"no plan (no room or unknown grid)"); gInPass = NO; return; }
+        if (!plan || !g) {
+            static const char *last = NULL;
+            if (last != gWhy) { last = gWhy; Note(@"overlay", [NSString stringWithFormat:@"no plan: %s", gWhy]); }
+            gInPass = NO; return;
+        }
         for (COIPlace *p in plan) {
             UIView *v = p.v;
             CGFloat W = g.cw + (p.w - 1) * g.px, H = g.ch + (p.h - 1) * g.py;
@@ -1165,7 +1189,7 @@ static void COIApplyView(UIView *iv) {
     if (!gOverlay) return;
     @try {
         NSNumber *cls = objc_getAssociatedObject(iv, kSpanKey);
-        UIView *img = [(SBIconView *)iv iconImageView];
+        UIView *img = COIImg(iv);
         if (![img isKindOfClass:[UIView class]]) return;
         UIImageView *big = (UIImageView *)[iv viewWithTag:kBigTag];
         BOOL hid = [objc_getAssociatedObject(iv, kHidKey) boolValue];
@@ -1364,7 +1388,7 @@ static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g)
     COIHandle *h = (COIHandle *)handle;
     UIView *iv = h.iconView;
     UIView *lv = iv ? COIListViewOf(iv) : nil;
-    UIView *img = iv ? [(SBIconView *)iv iconImageView] : nil;
+    UIView *img = iv ? COIImg(iv) : nil;
     if (!lv || ![img isKindOfClass:[UIView class]]) { g.enabled = NO; g.enabled = YES; return; }
 
     switch (g.state) {
@@ -1503,7 +1527,7 @@ static void UpdateHandle(UIView *iv) {
     }
     if (!ok) { if (h && !h.hidden && gDragView != iv) h.hidden = YES; return; }
 
-    UIView *img = [(SBIconView *)iv iconImageView];
+    UIView *img = COIImg(iv);
     if (![img isKindOfClass:[UIView class]]) return;
     if (gDragView == iv) return;                       // the drag moves the handle itself
     if (!h) {
@@ -1664,7 +1688,7 @@ static void UpdateHandle(UIView *iv) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.4.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.4.2 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1745,7 +1769,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.4.1 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.4.2 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
