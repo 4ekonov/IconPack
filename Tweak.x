@@ -1,4 +1,4 @@
-// ColorOSIcons v0.3.1
+// ColorOSIcons v0.3.3
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -474,6 +474,7 @@ static void SetPref(NSString *key, id value) {
 }
 
 static UIView *gPanel = nil;
+static BOOL gPanelCollapsed = NO;
 
 static void HidePanel(void) {
     UIView *p = gPanel;
@@ -545,7 +546,28 @@ static void ShowPanel(UIViewController *vc) {
         forControlEvents:UIControlEventTouchUpInside];
     [c addSubview:apply];
 
+    // Grabber + header: tap to slide the panel down (only the strip stays), tap the strip to bring it back.
+    UIView *grab = [[UIView alloc] initWithFrame:CGRectMake((w - 40) / 2, 6, 40, 5)];
+    grab.backgroundColor = [UIColor colorWithWhite:1 alpha:0.55];
+    grab.layer.cornerRadius = 2.5;
+    grab.userInteractionEnabled = NO;
+    [c addSubview:grab];
+    UIButton *hdr = [UIButton buttonWithType:UIButtonTypeCustom];
+    hdr.frame = CGRectMake(0, 0, w, 38);
+    __weak UIView *wp = panel;
+    [hdr addAction:[UIAction actionWithHandler:^(UIAction *a) {
+        UIView *p = wp;
+        if (!p) return;
+        gPanelCollapsed = !gPanelCollapsed;
+        [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0.3
+                            options:UIViewAnimationOptionAllowUserInteraction
+                         animations:^{ p.transform = gPanelCollapsed ? CGAffineTransformMakeTranslation(0, h - 30 + 24 + bottom) : CGAffineTransformIdentity; }
+                         completion:nil];
+    }] forControlEvents:UIControlEventTouchUpInside];
+    [c addSubview:hdr];
+
     panel.alpha = 0;
+    if (gPanelCollapsed) panel.transform = CGAffineTransformMakeTranslation(0, h - 30 + 24 + bottom);
     [host addSubview:panel];
     [host bringSubviewToFront:panel];
     gPanel = panel;
@@ -704,7 +726,7 @@ static __thread int gInfoDepth = 0;
 
 static SBIconImageInfo COIFinalInfo(NSUInteger cls, SBIconImageInfo n1, SBIconImageInfo n2, SBIconImageInfo nc) {
     SBIconImageInfo r = CustomClass(cls) ? CustomInfo(cls, n1, n2) : nc;
-    if (gEnabled && fabs(gIconScale - 1.0) > 0.01) {
+    if (gEnabled && fabs(gIconScale - 1.0) > 0.01 && (cls == 1 || CustomClass(cls))) {
         r.size = CGSizeMake(r.size.width * gIconScale, r.size.height * gIconScale);
         r.continuousCornerRadius *= gIconScale;
     }
@@ -1066,7 +1088,12 @@ static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g)
 static void UpdateHandle(UIView *iv) {
     COIHandle *h = (COIHandle *)[iv viewWithTag:kHandleTag];
     id icon = [(SBIconView *)iv icon];
-    BOOL ok = gResizeActive && gEditing && icon &&
+    BOOL ed = gEditing;
+    if (!ed && gResizeActive) {
+        UIView *l0 = COIListViewOf(iv);
+        if ([l0 respondsToSelector:@selector(isEditing)]) ed = ((BOOL (*)(id, SEL))objc_msgSend)(l0, @selector(isEditing));
+    }
+    BOOL ok = gResizeActive && ed && icon &&
               ([icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")] ||
                [icon isKindOfClass:NSClassFromString(@"SBFolderIcon")]);
     UIView *lv = ok ? COIListViewOf(iv) : nil;
@@ -1206,13 +1233,20 @@ static void UpdateHandle(UIView *iv) {
     UpdateHandle((UIView *)self);
 }
 %end
+%hook SBIconListView
+- (void)setEditing:(BOOL)e animated:(BOOL)a {
+    %orig;
+    UIView *me = (UIView *)self;
+    dispatch_async(dispatch_get_main_queue(), ^{ RefreshIconViews(me); });
+}
+%end
 %end
 
 #pragma mark - diagnostics
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.3.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.3.3 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1290,7 +1324,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.3.1 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.3.3 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
