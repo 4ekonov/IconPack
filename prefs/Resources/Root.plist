@@ -70,6 +70,32 @@
 		</dict>
 		<dict>
 			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>label</key>
+			<string>Способ растягивания</string>
+			<key>key</key>
+			<string>resizeMode</string>
+			<key>default</key>
+			<string>overlay</string>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>validTitles</key>
+			<array>
+				<string>Наложение (без правки сетки, виджеты целы)</string>
+				<string>Сетка iOS (экспериментально)</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<string>overlay</string>
+				<string>grid</string>
+			</array>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+		</dict>
+		<dict>
+			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>Тема иконок</string>
