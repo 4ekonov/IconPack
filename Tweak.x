@@ -1,4 +1,4 @@
-// ColorOSIcons v0.3.3
+// ColorOSIcons v0.3.4
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -455,6 +455,20 @@ static UIImage *Process(id selfObj, UIImage *orig, SBIconImageInfo info, NSStrin
 %end
 %end
 
+@interface SBIconImageView : UIView
+@end
+
+// "Icon size": scales the icon picture itself (apps and folders), label and grid stay put.
+%group HookImageView
+%hook SBIconImageView
+- (void)layoutSubviews {
+    %orig;
+    CGFloat sc = gEnabled ? gIconScale : 1.0;
+    ((UIView *)self).transform = (fabs(sc - 1.0) < 0.01) ? CGAffineTransformIdentity : CGAffineTransformMakeScale(sc, sc);
+}
+%end
+%end
+
 #pragma mark - quick panel (shown while the home screen is in edit mode)
 
 static void RespringNow(void) {
@@ -508,7 +522,7 @@ static void ShowPanel(UIViewController *vc) {
                              UIViewAutoresizingFlexibleRightMargin;
     UIView *c = panel.contentView;
 
-    [c addSubview:PanelLabel(@"Тема и размер иконок", CGRectMake(18, 12, w - 36, 22), 16, UIFontWeightSemibold)];
+    [c addSubview:PanelLabel(gResizeActive ? @"Тема и размер иконок" : @"Тема и размер (растягивание ОТКЛ.)", CGRectMake(18, 12, w - 36, 22), 16, UIFontWeightSemibold)];
 
     NSArray<NSString *> *values = @[@"auto", @"light", @"dark"];
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[@"Авто", @"Светлая", @"Тёмная"]];
@@ -720,16 +734,11 @@ static SBIconImageInfo CustomInfo(NSUInteger cls, SBIconImageInfo n1, SBIconImag
     return r;
 }
 
-// "Icon size": scales the icon image info that SpringBoard hands to every icon view,
-// so apps and folders change together and the grid adapts.
+// Custom resize classes: image info for the wide / tall / big sizes.
 static __thread int gInfoDepth = 0;
 
 static SBIconImageInfo COIFinalInfo(NSUInteger cls, SBIconImageInfo n1, SBIconImageInfo n2, SBIconImageInfo nc) {
     SBIconImageInfo r = CustomClass(cls) ? CustomInfo(cls, n1, n2) : nc;
-    if (gEnabled && fabs(gIconScale - 1.0) > 0.01 && (cls == 1 || CustomClass(cls))) {
-        r.size = CGSizeMake(r.size.width * gIconScale, r.size.height * gIconScale);
-        r.continuousCornerRadius *= gIconScale;
-    }
     return r;
 }
 
@@ -1246,7 +1255,7 @@ static void UpdateHandle(UIView *iv) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.3.3 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.3.4 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1311,11 +1320,13 @@ static void COIExceptionHandler(NSException *e) {
 }
 
 // Moves the previous run's crash log aside. YES if that crash went through this tweak.
+static BOOL gCrashedAny = NO;
 static BOOL COIRotateCrashLog(void) {
     NSString *cur = [kDebugDir stringByAppendingString:@"/crash.txt"];
     NSString *saved = [kDebugDir stringByAppendingString:@"/crash_saved.txt"];
     NSData *d = [NSData dataWithContentsOfFile:cur];
     if (d.length == 0) return NO;
+    gCrashedAny = YES;
     NSFileManager *fm = [NSFileManager defaultManager];
     [fm removeItemAtPath:saved error:nil];
     [fm moveItemAtPath:cur toPath:saved error:nil];
@@ -1324,7 +1335,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.3.3 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.3.4 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
@@ -1350,8 +1361,8 @@ static void COIInstallCrashLog(void) {
         [@"crash inside ColorOSIcons, see crash_saved.txt" writeToFile:kDisabled atomically:YES encoding:NSUTF8StringEncoding error:nil];
         tripped = YES;
     }
-    if (gResizeEnabled && !tripped && [fm fileExistsAtPath:kMarker]) {
-        [@"previous start did not finish" writeToFile:kDisabled atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (gResizeEnabled && !tripped && gCrashedAny && [fm fileExistsAtPath:kMarker]) {
+        [@"crash during previous start" writeToFile:kDisabled atomically:YES encoding:NSUTF8StringEncoding error:nil];
         tripped = YES;
     }
     gGuardTripped = tripped;
@@ -1373,9 +1384,8 @@ static void COIInstallCrashLog(void) {
     if ([ic instancesRespondToSelector:@selector(generateIconImageWithInfo:)])   { %init(HookGenerate); }
     if ([ic instancesRespondToSelector:@selector(iconImageWithInfo:)])           { %init(HookIconImage); }
     if ([ic instancesRespondToSelector:@selector(unmaskedIconImageWithInfo:)])   { %init(HookUnmasked); }
-    if (gResizeActive || (gEnabled && fabs(gIconScale - 1.0) > 0.01)) {
-        if (NSClassFromString(@"SBIconListView")) { %init(HookInfo); }
-    }
+    if (gResizeActive && NSClassFromString(@"SBIconListView")) { %init(HookInfo); }
+    if (NSClassFromString(@"SBIconImageView")) { %init(HookImageView); }
     if (NSClassFromString(@"SBRootFolderController")) { %init(HookEditing); }
     if (gResizeActive) {
         if (NSClassFromString(@"SBIconListModel") && NSClassFromString(@"SBIconListView")) { %init(HookSizes); }
