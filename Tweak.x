@@ -1018,6 +1018,7 @@ static const void *kBadgeKey = &kBadgeKey;    // NSValue CGPoint: where the badg
 @implementation COIPin @end
 
 static BOOL gInPass = NO;
+static NSUInteger gBadgeKills = 0;
 
 static COIPin *COIPinFor(UIView *v) {
     if (!gOverlay) return nil;
@@ -2131,7 +2132,6 @@ static CGRect COIAnimRect(id selfObj, CGRect r) {
 
 // ---- notification badges: always hidden, no switch ----
 @interface SBIconBadgeView : UIView @end
-static NSUInteger gBadgeKills = 0;
 static void COIKillBadge(UIView *b) {
     if (!b.hidden) b.hidden = YES;      // setHidden: below keeps it YES
     if (b.alpha != 0) b.alpha = 0;
