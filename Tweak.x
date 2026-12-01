@@ -1,4 +1,4 @@
-// ColorOSIcons v0.5.0
+// ColorOSIcons v0.5.1
 // SpringBoard, iOS 15-17, rootless.
 //
 // 1) Bundled icon pack (light + dark) replaces stock icons by bundle ID.
@@ -983,6 +983,20 @@ static NSUInteger COIClassOfIcon(id icon) {
 @implementation COIPlace @end
 
 static const char *gWhy = "";
+
+// Small append-only log for overlay problems: /var/mobile/Library/ColorOSIcons/overlay.txt (max ~24 KB).
+static void COILog(NSString *line) {
+    static NSFileHandle *fh = nil;
+    static NSUInteger written = 0;
+    if (written > 24000) return;
+    if (!fh) {
+        NSString *p = [kDebugDir stringByAppendingString:@"/overlay.txt"];
+        [[NSFileManager defaultManager] createFileAtPath:p contents:nil attributes:nil];
+        fh = [NSFileHandle fileHandleForWritingAtPath:p];
+    }
+    NSData *d = [[line stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    @try { [fh writeData:d]; written += d.length; } @catch (NSException *e) {}
+}
 static const void *kPinKey = &kPinKey;        // COIPin: where SpringBoard must keep this icon view
 static const void *kShadowCKey = &kShadowCKey; // NSValue CGPoint: the center SpringBoard last asked for
 static const void *kShadowSKey = &kShadowSKey; // NSValue CGSize: the size SpringBoard last asked for
@@ -1200,7 +1214,7 @@ static void COIPass(UIView *lv) {
         NSArray<COIPlace *> *plan = COIPlan(lv, &g);
         if (!plan || !g) {
             static const char *last = NULL;
-            if (last != gWhy) { last = gWhy; Note(@"overlay", [NSString stringWithFormat:@"no plan: %s", gWhy]); }
+            if (last != gWhy) { last = gWhy; Note(@"overlay", [NSString stringWithFormat:@"no plan: %s", gWhy]); COILog([NSString stringWithFormat:@"no plan: %s (page %@ %.0fx%.0f)", gWhy, NSStringFromClass([lv class]), lv.bounds.size.width, lv.bounds.size.height]); }
             gInPass = NO; return;
         }
         // views that are not part of the plan (reused views, other lists) go back to what SpringBoard wanted
@@ -1261,6 +1275,14 @@ static void COISchedule(UIView *lv) {
         objc_setAssociatedObject(l, kPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         COIPass(l);
     });
+}
+
+// An icon view that SpringBoard (re)attached or reused without us noticing: pack the page again.
+static void COIEnsure(UIView *iv) {
+    UIView *sv = iv.superview;
+    if (!gOverlay || !sv || !gSizeMap.count || ![sv isKindOfClass:NSClassFromString(@"SBIconListView")]) return;
+    if (COIPinFor(iv)) return;
+    COISchedule(sv);
 }
 
 static UIImage *COIBigImage(id icon, CGSize size) {
@@ -1346,9 +1368,16 @@ static UIView *COIFolderOverlay(id folderIcon, CGSize size, NSUInteger cls, UIVi
         }
         UIImageView *iv = [[UIImageView alloc] initWithImage:im];
         iv.frame = CGRectMake(x, y, side, side);
+        iv.contentMode = UIViewContentModeScaleAspectFit;
+        if (!im) {
+            iv.backgroundColor = [UIColor colorWithWhite:0.5 alpha:0.5];
+            iv.layer.cornerRadius = side * 0.225;
+            COILog([NSString stringWithFormat:@"folder mini %lu has no image (%@)", (unsigned long)k, IconKey(ic)]);
+        }
         objc_setAssociatedObject(iv, @selector(coiMini), ic, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         [c addSubview:iv];
     }
+    COILog([NSString stringWithFormat:@"folder overlay cls=%lu size=%.0fx%.0f apps=%lu", (unsigned long)cls, W, H, (unsigned long)apps.count]);
     objc_setAssociatedObject(c, kSigKey, sig, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return c;
 }
@@ -1819,6 +1848,14 @@ static void UpdateHandle(UIView *iv) {
     COIPin *p = COIPinFor(v);
     %orig(p ? p.c : c);
 }
+- (void)didMoveToSuperview {
+    %orig;
+    if (gOverlay && !gInPass) COISchedule(((UIView *)self).superview);
+}
+- (void)didMoveToWindow {
+    %orig;
+    if (gOverlay && !gInPass) COISchedule(((UIView *)self).superview);
+}
 - (void)setBounds:(CGRect)b {
     UIView *v = (UIView *)self;
     if (!gInPass && gOverlay)
@@ -1892,6 +1929,7 @@ static void UpdateHandle(UIView *iv) {
     %orig;
     STEP("IconView layoutSubviews");
     COIApplyView((UIView *)self);
+    COIEnsure((UIView *)self);
     UpdateHandle((UIView *)self);
 }
 %end
@@ -1909,7 +1947,7 @@ static void UpdateHandle(UIView *iv) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.5.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.5.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"bundled pack dir: %@\n", gBundledPack ?: @"NOT FOUND"];
     NSString *probe = gBundledPack ? [gBundledPack stringByAppendingString:@"/light/com.apple.mobilephone.png"] : nil;
@@ -1990,7 +2028,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.5.0 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.5.1 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
