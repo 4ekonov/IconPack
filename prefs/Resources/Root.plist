@@ -225,6 +225,30 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Диагностика</string>
+			<key>footerText</key>
+			<string>Воспроизведи ошибку на домашнем экране, потом нажми «Собрать отчёт» и пришли файл ColorOSIcons-report.txt из Файлы → Загрузки (также лежит в /var/mobile/Library/ColorOSIcons/report.txt).</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Собрать отчёт</string>
+			<key>action</key>
+			<string>makeReport</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSTitleValueCell</string>
+			<key>label</key>
+			<string>Отчёт</string>
+			<key>get</key>
+			<string>reportStatus:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
 		</dict>
 		<dict>
 			<key>cell</key>

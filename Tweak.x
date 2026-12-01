@@ -1,4 +1,4 @@
-// ColorOSIcons v0.6.1
+// ColorOSIcons v0.7.0
 // SpringBoard, iOS 15-17, rootless.
 //
 // Every icon (stock apps, Telegram, VK, Sileo ...) is recolored like iOS 18 "dark / light" icons:
@@ -92,11 +92,51 @@ static NSString *const kDebugDir = @"/var/mobile/Library/ColorOSIcons";
 static const char *volatile gStep = "start";   // last feature entered, written into crash.txt
 #define STEP(s) (gStep = (s))
 
+// ---------- diagnostics: everything goes to /var/mobile/Library/ColorOSIcons/ (see "Collect report" in settings)
+static NSMutableArray<NSString *> *gDiag = nil;
+static dispatch_queue_t gDiagQ = NULL;
+static BOOL gDiagDirty = NO;
+static CFAbsoluteTime gDiagT0 = 0;
+
+static void COIDiagFlushLocked(void) {
+    gDiagDirty = NO;
+    NSString *s = [gDiag componentsJoinedByString:@"\n"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [[s stringByAppendingString:@"\n"] writeToFile:[kDebugDir stringByAppendingString:@"/diag.txt"]
+                                        atomically:YES encoding:NSUTF8StringEncoding error:nil];
+}
+
+static void COIDiagFlush(void) {
+    if (!gDiagQ) return;
+    dispatch_sync(gDiagQ, ^{ COIDiagFlushLocked(); });
+}
+
+static void COIDiag(NSString *line) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gDiag = [NSMutableArray array];
+        gDiagQ = dispatch_queue_create("coi.diag", DISPATCH_QUEUE_SERIAL);
+        gDiagT0 = CFAbsoluteTimeGetCurrent();
+    });
+    double dt = CFAbsoluteTimeGetCurrent() - gDiagT0;
+    NSString *l = [NSString stringWithFormat:@"[%8.2f] %@", dt, line];
+    dispatch_async(gDiagQ, ^{
+        [gDiag addObject:l];
+        if (gDiag.count > 2500) [gDiag removeObjectsInRange:NSMakeRange(0, 800)];
+        if (!gDiagDirty) {
+            gDiagDirty = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), gDiagQ, ^{ COIDiagFlushLocked(); });
+        }
+    });
+}
+
 static void Note(NSString *bid, NSString *what) {
     @synchronized ([NSObject class]) {
         if (!gCallLog) gCallLog = [NSMutableArray array];
         if (gCallLog.count < 40) [gCallLog addObject:[NSString stringWithFormat:@"%@ -> %@", bid, what]];
     }
+    if (![bid hasPrefix:@"unmasked"] && ![bid hasPrefix:@"iconImage"] && ![bid hasPrefix:@"generate"])
+        COIDiag([NSString stringWithFormat:@"note %@ -> %@", bid, what]);
 }
 
 
@@ -591,6 +631,7 @@ static void ShowPanel(UIViewController *vc) {
 %hook SBRootFolderController
 - (void)setEditing:(BOOL)editing animated:(BOOL)animated {
     STEP("RootFolderController setEditing");
+    COIDiag([NSString stringWithFormat:@"EDITING -> %d", editing]);
     %orig;
     gEditing = editing;
     if (gResizeActive) {
@@ -935,6 +976,8 @@ static NSUInteger COIClassOfIcon(id icon) {
 @property (nonatomic) CGSize listSize;
 @end
 @implementation COIGeo @end
+static COIGeo *gGoodGeo = nil;      // lattice measured on a calm page, reused for all pages
+static CGFloat gGoodW = 0;
 
 @interface COIPlace : NSObject
 @property (nonatomic, strong) UIView *v;
@@ -949,6 +992,7 @@ static const char *gWhy = "";
 static void COILog(NSString *line) {
     static NSFileHandle *fh = nil;
     static NSUInteger written = 0;
+    COIDiag(line);
     if (written > 24000) return;
     if (!fh) {
         NSString *p = [kDebugDir stringByAppendingString:@"/overlay.txt"];
@@ -1051,11 +1095,9 @@ static UIView *COILabelOf(UIView *iv) {
 static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> *obs) {
     // Once a trustworthy lattice is known it is reused for every page: measuring again while SpringBoard
     // animates (unlock, page swipe, lazily created pages) gives garbage and shuffles the whole screen.
-    static COIGeo *gGood = nil;
-    static CGFloat gGoodW = 0;
-    if (gGood && fabs(gGoodW - lv.bounds.size.width) < 1) {
-        objc_setAssociatedObject(lv, kGeoKey, gGood, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        return gGood;
+    if (gGoodGeo && fabs(gGoodW - lv.bounds.size.width) < 1) {
+        objc_setAssociatedObject(lv, kGeoKey, gGoodGeo, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return gGoodGeo;
     }
     COIGeo *cached = objc_getAssociatedObject(lv, kGeoKey);
     if (cached && CGSizeEqualToSize(cached.listSize, lv.bounds.size)) return cached;
@@ -1104,8 +1146,10 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
     if (g.iw < 8 || g.ih < 8 || g.px < 20) { gWhy = "measure: bad numbers"; return cached; }
     objc_setAssociatedObject(lv, kGeoKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (cx.count >= 3 && cy.count >= 2 && g.px > g.cw * 0.9 && g.py > g.ch * 0.9 && lv.bounds.size.width > 200) {
-        gGood = g;
+        gGoodGeo = g;
         gGoodW = lv.bounds.size.width;
+        COIDiag([NSString stringWithFormat:@"GOOD GEO stored: px=%.1f py=%.1f x0=%.1f y0=%.1f cw=%.1f ch=%.1f iw=%.1f ih=%.1f cols=%ld rows=%ld listW=%.0f",
+                 g.px, g.py, g.x0, g.y0, g.cw, g.ch, g.iw, g.ih, (long)g.cols, (long)g.rows, lv.bounds.size.width]);
     }
     return g;
 }
@@ -1204,8 +1248,13 @@ static NSArray<COIPlace *> *COIPlan(UIView *lv, COIGeo **outGeo) {
     return out;
 }
 
+static NSHashTable *gLists = nil;     // every icon list view we have seen (weak)
+static void COISnapshotSoon(NSString *reason, double delay);
+
 static void COIPass(UIView *lv) {
     STEP("COIPass");
+    if (!gLists) gLists = [NSHashTable weakObjectsHashTable];
+    if (lv) [gLists addObject:lv];
     if (!gOverlay || gInPass || !lv || !COIIsRootPage(lv)) return;
     gInPass = YES;
     @try {
@@ -1226,6 +1275,22 @@ static void COIPass(UIView *lv) {
                 g.badgeDx = bd.center.x - (g.ix + g.iw);
                 g.badgeDy = bd.center.y - g.iy;
                 break;
+            }
+        }
+        {
+            static NSString *lastSig = nil;
+            NSMutableString *sig = [NSMutableString string];
+            NSUInteger stretched = 0;
+            for (COIPlace *p in plan) {
+                if (p.cls > 1) { stretched++; [sig appendFormat:@"%@:%ld,%ld,%ld,%ld ", IconKey([(SBIconView *)p.v icon]), (long)p.c, (long)p.r, (long)p.w, (long)p.h]; }
+            }
+            NSString *full = [NSString stringWithFormat:@"%p %@", lv, sig];
+            if (!lastSig || ![lastSig isEqualToString:full]) {
+                lastSig = full;
+                COIDiag([NSString stringWithFormat:@"PASS lv=%p %.0fx%.0f views=%lu stretched=%lu good=%d %@", lv,
+                         lv.bounds.size.width, lv.bounds.size.height, (unsigned long)plan.count, (unsigned long)stretched,
+                         g == gGoodGeo, sig]);
+                if (stretched) COISnapshotSoon(@"pass", 2.0);
             }
         }
         // views that are not part of the plan (reused views, other lists) go back to what SpringBoard wanted
@@ -1297,6 +1362,92 @@ static void COIEnsure(UIView *iv) {
     if (!gOverlay || !sv || !gSizeMap.count || ![sv isKindOfClass:NSClassFromString(@"SBIconListView")]) return;
     if (COIPinFor(iv)) return;
     COISchedule(sv);
+}
+
+
+static NSString *COIRect(CGRect r) { return [NSString stringWithFormat:@"(%.1f,%.1f %.1fx%.1f)", r.origin.x, r.origin.y, r.size.width, r.size.height]; }
+static NSString *COIPt(CGPoint p) { return [NSString stringWithFormat:@"(%.1f,%.1f)", p.x, p.y]; }
+
+static void COISnapshot(NSString *reason) {
+    NSMutableString *o = [NSMutableString string];
+    NSDateFormatter *df = [[NSDateFormatter alloc] init];
+    df.dateFormat = @"yyyy-MM-dd HH:mm:ss";
+    [o appendFormat:@"=== snapshot '%@' %@  v0.7.0 overlay=%d editing=%d ===\n", reason, [df stringFromDate:[NSDate date]], gOverlay, gEditing];
+    [o appendFormat:@"screen %@ scale %.0f\n", COIRect([UIScreen mainScreen].bounds), [UIScreen mainScreen].scale];
+    if (gGoodGeo)
+        [o appendFormat:@"GOOD GEO px=%.1f py=%.1f x0=%.1f y0=%.1f cw=%.1f ch=%.1f iw=%.1f ih=%.1f ix=%.1f iy=%.1f cols=%ld rows=%ld badge=(%.1f,%.1f) labelGap=%.1f\n",
+         gGoodGeo.px, gGoodGeo.py, gGoodGeo.x0, gGoodGeo.y0, gGoodGeo.cw, gGoodGeo.ch, gGoodGeo.iw, gGoodGeo.ih,
+         gGoodGeo.ix, gGoodGeo.iy, (long)gGoodGeo.cols, (long)gGoodGeo.rows, gGoodGeo.badgeDx, gGoodGeo.badgeDy, gGoodGeo.labelGap];
+    else [o appendString:@"GOOD GEO: none yet\n"];
+    [o appendFormat:@"sizes map: %@\n", gSizeMap ?: @{}];
+    Class ivc = NSClassFromString(@"SBIconView");
+    NSUInteger n = 0;
+    for (UIView *lv in gLists.allObjects) {
+        n++;
+        id folder = Call0(Call0(lv, @"model"), @"folder");
+        NSArray *icons = Call0(Call0(lv, @"model"), @"icons");
+        UIWindow *w = lv.window;
+        [o appendFormat:@"\n-- list %p %@ frame=%@ bounds=%@ hidden=%d alpha=%.2f inWindow=%d super=%@ folder=%@ modelIcons=%lu root=%d\n",
+         lv, NSStringFromClass([lv class]), COIRect(lv.frame), COIRect(lv.bounds), lv.hidden, lv.alpha, w != nil,
+         NSStringFromClass([lv.superview class]), NSStringFromClass([folder class]),
+         (unsigned long)([icons isKindOfClass:[NSArray class]] ? icons.count : 0), COIIsRootPage(lv)];
+        if (w) [o appendFormat:@"   on screen rect=%@\n", COIRect([lv convertRect:lv.bounds toView:nil])];
+        COIGeo *g = objc_getAssociatedObject(lv, kGeoKey);
+        [o appendFormat:@"   geo: %@\n", g ? (g == gGoodGeo ? @"good" : @"own") : @"none"];
+        for (UIView *v in lv.subviews) {
+            if (![v isKindOfClass:ivc]) continue;
+            id icon = [(SBIconView *)v icon];
+            NSValue *sc = objc_getAssociatedObject(v, kShadowCKey), *ss = objc_getAssociatedObject(v, kShadowSKey);
+            COIPin *pin = objc_getAssociatedObject(v, kPinKey);
+            NSNumber *span = objc_getAssociatedObject(v, kSpanKey);
+            UIView *img = COIImg(v), *big = [v viewWithTag:kBigTag], *bd = COIBadgeOf(v);
+            [o appendFormat:@"   %-34@ %@ center=%@ bounds=%@ hid=%d a=%.2f native=%@/%@ pin=%@/%@ pinOK=%d span=%@ map=%lu img=%@ imgA=%.1f big=%@ badge=%@\n",
+             IconKey(icon) ?: NSStringFromClass([icon class]), [icon isKindOfClass:NSClassFromString(@"SBFolderIcon")] ? @"F" : ([icon isKindOfClass:NSClassFromString(@"SBApplicationIcon")] ? @"A" : @"W"),
+             COIPt(v.center), COIRect(v.bounds), v.hidden, v.alpha,
+             sc ? COIPt(sc.CGPointValue) : @"-", ss ? NSStringFromCGSize(ss.CGSizeValue) : @"-",
+             pin ? COIPt(pin.c) : @"-", pin ? NSStringFromCGSize(pin.s) : @"-", COIPinFor(v) != nil,
+             span ?: @"-", (unsigned long)COIClassOfIcon(icon),
+             img ? COIRect(img.frame) : @"-", img ? img.alpha : -1.0, big ? COIRect(big.frame) : @"-", bd ? COIPt(bd.center) : @"-"];
+        }
+    }
+    [o appendFormat:@"\nlists seen: %lu\n", (unsigned long)n];
+    NSString *file = [NSString stringWithFormat:@"%@/snapshot_%@.txt", kDebugDir, reason];
+    [[NSFileManager defaultManager] createDirectoryAtPath:kDebugDir withIntermediateDirectories:YES attributes:nil error:nil];
+    [o writeToFile:file atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    COIDiag([NSString stringWithFormat:@"snapshot '%@' written (%lu lists)", reason, (unsigned long)n]);
+}
+
+static void COISnapshotSoon(NSString *reason, double delay) {
+    static NSMutableDictionary *last = nil;
+    if (!last) last = [NSMutableDictionary dictionary];
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - [last[reason] doubleValue] < 4.0) return;
+    last[reason] = @(now);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ COISnapshot(reason); });
+}
+
+static void DumpDiagnostics(void);
+
+// One file with everything: /var/mobile/Library/ColorOSIcons/report.txt (+ copy in Files -> Downloads).
+static void COIBuildReport(void) {
+    COIDiagFlush();
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableString *r = [NSMutableString stringWithString:@"##### ColorOSIcons report v0.7.0 #####\n"];
+    NSArray *names = @[@"debug.txt", @"diag.txt", @"snapshot_manual.txt", @"snapshot_unlock.txt", @"snapshot_unlock_late.txt",
+                       @"snapshot_pass.txt", @"snapshot_start.txt", @"snapshot_folderopen.txt", @"overlay.txt",
+                       @"crash_saved.txt", @"crash.txt", @".disabled"];
+    for (NSString *nm in names) {
+        NSString *p = [kDebugDir stringByAppendingFormat:@"/%@", nm];
+        NSString *s = [NSString stringWithContentsOfFile:p encoding:NSUTF8StringEncoding error:nil];
+        if (!s.length) continue;
+        if ([nm isEqualToString:@"debug.txt"] && s.length > 6000) s = [s substringToIndex:6000];   // method dumps are long
+        [r appendFormat:@"\n\n########## %@ ##########\n%@", nm, s];
+    }
+    NSString *out = [kDebugDir stringByAppendingString:@"/report.txt"];
+    [r writeToFile:out atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSString *dl = @"/var/mobile/Media/Downloads";
+    [fm createDirectoryAtPath:dl withIntermediateDirectories:YES attributes:nil error:nil];
+    [r writeToFile:[dl stringByAppendingString:@"/ColorOSIcons-report.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
 }
 
 static UIImage *COIBigImage(id icon, CGSize size) {
@@ -1407,6 +1558,9 @@ static void COIApplyView(UIView *iv) {
             id cur = [(SBIconView *)iv icon];
             NSValue *owner = objc_getAssociatedObject(iv, kIconKey);
             if (!cur || owner.nonretainedObjectValue != cur || COIClassOfIcon(cur) != cls.unsignedIntegerValue) {
+                COIDiag([NSString stringWithFormat:@"STALE clear view=%p icon=%@ owner=%d cls=%lu map=%lu", iv, IconKey(cur),
+                         owner.nonretainedObjectValue == cur, (unsigned long)cls.unsignedIntegerValue,
+                         (unsigned long)(cur ? COIClassOfIcon(cur) : 0)]);
                 objc_setAssociatedObject(iv, kSpanKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 objc_setAssociatedObject(iv, kPinKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
                 NSValue *ss = objc_getAssociatedObject(iv, kShadowSKey);
@@ -1642,6 +1796,8 @@ static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g)
             gDragStartClass = gOverlay ? COIClassOfIcon(icon) : (NSUInteger)COIClamp((CGFloat)UIntCall(icon, @selector(gridSizeClass)), 1, 4);
             { UIView *bg = [iv viewWithTag:kBigTag]; gDragVis = bg ?: img; }
             gDragClass = gDragStartClass;
+            COIDiag([NSString stringWithFormat:@"DRAG begin %@ startCls=%lu sizes=%@ %@ %@ %@", IconKey(icon), (unsigned long)gDragStartClass,
+                     NSStringFromCGSize(gSizes[1]), NSStringFromCGSize(gSizes[2]), NSStringFromCGSize(gSizes[3]), NSStringFromCGSize(gSizes[4])]);
             gDragBase = [iv convertRect:img.bounds fromView:img];
             UIView *p = lv;
             while (p && ![p isKindOfClass:[UIScrollView class]]) p = p.superview;
@@ -1687,6 +1843,7 @@ static void HandleResizeGesture(UIView *handle, UILongPressGestureRecognizer *g)
             BOOL commit = (g.state == UIGestureRecognizerStateEnded);
             NSUInteger cls = commit ? gDragClass : gDragStartClass;
             NSUInteger startCls = gDragStartClass;
+            COIDiag([NSString stringWithFormat:@"DRAG end %@ commit=%d %lu -> %lu", IconKey([(SBIconView *)iv icon]), commit, (unsigned long)startCls, (unsigned long)cls]);
             CGRect base = gDragBase;
             CGSize target = gSizes[cls];
             UIView *vis = gDragVis ?: img;
@@ -1864,6 +2021,10 @@ static void UpdateHandle(UIView *iv) {
         COISchedule(v.superview);
     }
     COIPin *p = COIPinFor(v);
+    if (p && hypot(p.c.x - c.x, p.c.y - c.y) > 1) {
+        static int n = 0;
+        if (n++ < 60) COIDiag([NSString stringWithFormat:@"PIN override %@ native=%@ pinned=%@", IconKey([(SBIconView *)v icon]), COIPt(c), COIPt(p.c)]);
+    }
     %orig(p ? p.c : c);
 }
 - (void)didMoveToSuperview {
@@ -1912,6 +2073,12 @@ static CGRect COIAnimRect(id selfObj, CGRect r) {
     id icon = [(SBIconView *)selfObj icon];
     if (![icon isKindOfClass:NSClassFromString(@"SBFolderIcon")]) return r;
     CGFloat s = MIN(r.size.width, r.size.height);
+    static int n = 0;
+    if (n++ < 40) {
+        COIDiag([NSString stringWithFormat:@"FOLDER anim rect asked: tile=%@ -> square %.1f; callers: %@", COIRect(r), s,
+                 [[[NSThread callStackSymbols] subarrayWithRange:NSMakeRange(1, MIN(4, [NSThread callStackSymbols].count - 1))] componentsJoinedByString:@" | "]]);
+        COISnapshotSoon(@"folderopen", 0.6);
+    }
     return CGRectMake(r.origin.x, r.origin.y, s, s);
 }
 
@@ -1942,6 +2109,12 @@ static CGRect COIAnimRect(id selfObj, CGRect r) {
 
 %group HookOverlay
 %hook SBIconListView
+- (void)didMoveToWindow {
+    %orig;
+    static int n = 0;
+    UIView *me = (UIView *)self;
+    if (n++ < 120) COIDiag([NSString stringWithFormat:@"LIST didMoveToWindow %p window=%d frame=%@ hidden=%d", me, me.window != nil, COIRect(me.frame), me.hidden]);
+}
 - (void)layoutSubviews {
     %orig;
     COIPass((UIView *)self);
@@ -2009,7 +2182,7 @@ static CGRect COIAnimRect(id selfObj, CGRect r) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.6.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.7.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"prefs: enabled=%d recolor=%d style=%@ glyphScale=%.2f\n",
         gEnabled, gRestyleOthers, gStyle, gGlyphScale];
@@ -2087,7 +2260,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.6.1 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.7.0 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
@@ -2160,7 +2333,26 @@ static void COIInstallCrashLog(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
 
-    int t1, t2;
+    int t1, t2, t3, t4, t5;
+    COIDiag([NSString stringWithFormat:@"START v0.7.0 overlay=%d resizeActive=%d guardTripped=%d iOS %@", gOverlay, gResizeActive, gGuardTripped,
+             [UIDevice currentDevice].systemVersion]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ COISnapshot(@"start"); });
+    // Settings -> "Collect report": snapshot of every page + one file with all logs.
+    notify_register_dispatch("com.coloros.icons/report", &t3, dispatch_get_main_queue(), ^(int t) {
+        COIDiag(@"REPORT requested");
+        DumpDiagnostics();
+        COISnapshot(@"manual");
+        COIBuildReport();
+    });
+    // unlock / lock: the home screen layout broke right after unlocking, so record what happens then.
+    notify_register_dispatch("com.apple.springboard.lockstate", &t4, dispatch_get_main_queue(), ^(int t) {
+        uint64_t st = 0; notify_get_state(t, &st);
+        COIDiag([NSString stringWithFormat:@"LOCKSTATE %llu", st]);
+        if (st == 0) { COISnapshotSoon(@"unlock", 1.5); COISnapshotSoon(@"unlock_late", 6.0); }
+    });
+    notify_register_dispatch("com.apple.springboard.lockcomplete", &t5, dispatch_get_main_queue(), ^(int t) {
+        COIDiag(@"LOCKCOMPLETE");
+    });
     notify_register_dispatch("com.coloros.icons/reload", &t1, dispatch_get_main_queue(), ^(int t) {
         loadPrefs();
         COIReloadSizes();
