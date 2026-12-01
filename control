@@ -1,6 +1,6 @@
 Package: com.coloros.icons
 Name: ColorOSIcons
-Version: 0.8.0
+Version: 0.8.2
 Architecture: iphoneos-arm64
 Description: Recolor for every icon (dark/light, like iOS 18), resizable icons and folders
 Maintainer: you
