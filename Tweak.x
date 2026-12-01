@@ -1,4 +1,4 @@
-// ColorOSIcons v0.7.0
+// ColorOSIcons v0.8.0
 // SpringBoard, iOS 15-17, rootless.
 //
 // Every icon (stock apps, Telegram, VK, Sileo ...) is recolored like iOS 18 "dark / light" icons:
@@ -1262,6 +1262,12 @@ static void COIPass(UIView *lv) {
         NSArray<COIPlace *> *plan = COIPlan(lv, &g);
         if (!plan || !g) {
             static const char *last = NULL;
+            if (gWhy && !strcmp(gWhy, "widget view not created yet")) {
+                __weak UIView *wl = lv;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    UIView *l = wl; if (l && l.window) COIPass(l);
+                });
+            }
             if (last != gWhy) { last = gWhy; Note(@"overlay", [NSString stringWithFormat:@"no plan: %s", gWhy]); COILog([NSString stringWithFormat:@"no plan: %s (page %@ %.0fx%.0f)", gWhy, NSStringFromClass([lv class]), lv.bounds.size.width, lv.bounds.size.height]); }
             gInPass = NO; return;
         }
@@ -1364,6 +1370,17 @@ static void COIEnsure(UIView *iv) {
     COISchedule(sv);
 }
 
+// An icon whose saved size is bigger than 1x1 appears (page created / unlock / reuse): place it right away,
+// not one run-loop turn later, otherwise it flashes at its native position.
+static void COIPass(UIView *lv);
+static void COIEarly(UIView *iv) {
+    UIView *sv = iv.superview;
+    if (!gOverlay || gInPass || !sv || !gSizeMap.count || ![sv isKindOfClass:NSClassFromString(@"SBIconListView")]) return;
+    id icon = [(SBIconView *)iv icon];
+    if (!icon || COIClassOfIcon(icon) <= 1 || COIPinFor(iv)) return;
+    COIPass(sv);
+}
+
 
 static NSString *COIRect(CGRect r) { return [NSString stringWithFormat:@"(%.1f,%.1f %.1fx%.1f)", r.origin.x, r.origin.y, r.size.width, r.size.height]; }
 static NSString *COIPt(CGPoint p) { return [NSString stringWithFormat:@"(%.1f,%.1f)", p.x, p.y]; }
@@ -1372,8 +1389,9 @@ static void COISnapshot(NSString *reason) {
     NSMutableString *o = [NSMutableString string];
     NSDateFormatter *df = [[NSDateFormatter alloc] init];
     df.dateFormat = @"yyyy-MM-dd HH:mm:ss";
-    [o appendFormat:@"=== snapshot '%@' %@  v0.7.0 overlay=%d editing=%d ===\n", reason, [df stringFromDate:[NSDate date]], gOverlay, gEditing];
+    [o appendFormat:@"=== snapshot '%@' %@  v0.8.0 overlay=%d editing=%d ===\n", reason, [df stringFromDate:[NSDate date]], gOverlay, gEditing];
     [o appendFormat:@"screen %@ scale %.0f\n", COIRect([UIScreen mainScreen].bounds), [UIScreen mainScreen].scale];
+    [o appendFormat:@"badges hidden by hook: %lu times\n", (unsigned long)gBadgeKills];
     if (gGoodGeo)
         [o appendFormat:@"GOOD GEO px=%.1f py=%.1f x0=%.1f y0=%.1f cw=%.1f ch=%.1f iw=%.1f ih=%.1f ix=%.1f iy=%.1f cols=%ld rows=%ld badge=(%.1f,%.1f) labelGap=%.1f\n",
          gGoodGeo.px, gGoodGeo.py, gGoodGeo.x0, gGoodGeo.y0, gGoodGeo.cw, gGoodGeo.ch, gGoodGeo.iw, gGoodGeo.ih,
@@ -1432,7 +1450,7 @@ static void DumpDiagnostics(void);
 static void COIBuildReport(void) {
     COIDiagFlush();
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSMutableString *r = [NSMutableString stringWithString:@"##### ColorOSIcons report v0.7.0 #####\n"];
+    NSMutableString *r = [NSMutableString stringWithString:@"##### ColorOSIcons report v0.8.0 #####\n"];
     NSArray *names = @[@"debug.txt", @"diag.txt", @"snapshot_manual.txt", @"snapshot_unlock.txt", @"snapshot_unlock_late.txt",
                        @"snapshot_pass.txt", @"snapshot_start.txt", @"snapshot_folderopen.txt", @"overlay.txt",
                        @"crash_saved.txt", @"crash.txt", @".disabled"];
@@ -1578,8 +1596,12 @@ static void COIApplyView(UIView *iv) {
             return;
         }
         CGRect r = [objc_getAssociatedObject(iv, kRectKey) CGRectValue];
-        img.bounds = CGRectMake(0, 0, r.size.width, r.size.height);
-        img.center = CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+        {   // SpringBoard's own picture stays a normal square at the top-left: the folder open / close
+            // animation scales it, a stretched one made the opened folder crooked and cut off.
+            CGFloat sq = MIN(r.size.width, r.size.height);
+            img.bounds = CGRectMake(0, 0, sq, sq);
+            img.center = CGPointMake(r.origin.x + sq / 2, r.origin.y + sq / 2);
+        }
         id icon = [(SBIconView *)iv icon];
         CGFloat sc = gEnabled ? gIconScale : 1.0;
         CGAffineTransform st = fabs(sc - 1.0) < 0.01 ? CGAffineTransformIdentity : CGAffineTransformMakeScale(sc, sc);
@@ -2029,11 +2051,11 @@ static void UpdateHandle(UIView *iv) {
 }
 - (void)didMoveToSuperview {
     %orig;
-    if (gOverlay && !gInPass) COISchedule(((UIView *)self).superview);
+    if (gOverlay && !gInPass) { COIEarly((UIView *)self); COISchedule(((UIView *)self).superview); }
 }
 - (void)didMoveToWindow {
     %orig;
-    if (gOverlay && !gInPass) COISchedule(((UIView *)self).superview);
+    if (gOverlay && !gInPass) { COIEarly((UIView *)self); COISchedule(((UIView *)self).superview); }
 }
 - (void)setBounds:(CGRect)b {
     UIView *v = (UIView *)self;
@@ -2104,6 +2126,32 @@ static CGRect COIAnimRect(id selfObj, CGRect r) {
     CGRect r; if (COIStretchedRect(self, &r)) return COIAnimRect(self, r).size;
     return %orig;
 }
+%end
+%end
+
+// ---- notification badges: always hidden, no switch ----
+@interface SBIconBadgeView : UIView @end
+static NSUInteger gBadgeKills = 0;
+static void COIKillBadge(UIView *b) {
+    if (!b.hidden) b.hidden = YES;      // setHidden: below keeps it YES
+    if (b.alpha != 0) b.alpha = 0;
+    gBadgeKills++;
+}
+%group HookBadgeView
+%hook SBIconBadgeView
+- (void)didMoveToSuperview { %orig; COIKillBadge((UIView *)self); }
+- (void)didMoveToWindow { %orig; COIKillBadge((UIView *)self); }
+- (void)layoutSubviews { %orig; COIKillBadge((UIView *)self); }
+- (void)setHidden:(BOOL)h { %orig(YES); }
+- (void)setAlpha:(CGFloat)a { %orig(0); }
+%end
+%end
+%group HookBadgeModel
+%hook SBIcon
+- (id)badgeNumberOrString { return nil; }
+%end
+%hook SBFolderIcon
+- (id)badgeNumberOrString { return nil; }
 %end
 %end
 
@@ -2182,7 +2230,7 @@ static CGRect COIAnimRect(id selfObj, CGRect r) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.7.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.8.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"prefs: enabled=%d recolor=%d style=%@ glyphScale=%.2f\n",
         gEnabled, gRestyleOthers, gStyle, gGlyphScale];
@@ -2260,7 +2308,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.7.0 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.8.0 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
@@ -2329,12 +2377,19 @@ static void COIInstallCrashLog(void) {
         if (gOverlay && NSClassFromString(@"SBIconView")) { %init(HookFrames); }
     }
     if (NSClassFromString(@"SBIconView") && NSClassFromString(@"SBHIconManager")) { %init(HookFolderLaunch); }
+    // Notification badges (red circles) are removed for good: the view and the model value.
+    if (NSClassFromString(@"SBIconBadgeView")) { %init(HookBadgeView); }
+    {
+        Class bi = NSClassFromString(@"SBIcon"), bf = NSClassFromString(@"SBFolderIcon");
+        SEL bs = NSSelectorFromString(@"badgeNumberOrString");
+        if (bi && bf && [bi instancesRespondToSelector:bs] && [bf instancesRespondToSelector:bs]) { %init(HookBadgeModel); }
+    }
     NSLog(@"[ColorOSIcons] hook installed: %d", gHookInstalled);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ DumpDiagnostics(); });
 
     int t1, t2, t3, t4, t5;
-    COIDiag([NSString stringWithFormat:@"START v0.7.0 overlay=%d resizeActive=%d guardTripped=%d iOS %@", gOverlay, gResizeActive, gGuardTripped,
+    COIDiag([NSString stringWithFormat:@"START v0.8.0 overlay=%d resizeActive=%d guardTripped=%d iOS %@", gOverlay, gResizeActive, gGuardTripped,
              [UIDevice currentDevice].systemVersion]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 12 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ COISnapshot(@"start"); });
     // Settings -> "Collect report": snapshot of every page + one file with all logs.
