@@ -140,21 +140,7 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>Заменять стоковые иконки</string>
-			<key>key</key>
-			<string>usePack</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Перекрашивать остальные приложения</string>
+			<string>Перекрашивать иконки</string>
 			<key>key</key>
 			<string>restyleOthers</string>
 			<key>default</key>
