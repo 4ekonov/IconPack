@@ -1,4 +1,4 @@
-// ColorOSIcons v0.6.0
+// ColorOSIcons v0.6.1
 // SpringBoard, iOS 15-17, rootless.
 //
 // Every icon (stock apps, Telegram, VK, Sileo ...) is recolored like iOS 18 "dark / light" icons:
@@ -1049,6 +1049,14 @@ static UIView *COILabelOf(UIView *iv) {
 
 // Measure the native lattice from the positions SpringBoard itself asked for (shadow values).
 static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> *obs) {
+    // Once a trustworthy lattice is known it is reused for every page: measuring again while SpringBoard
+    // animates (unlock, page swipe, lazily created pages) gives garbage and shuffles the whole screen.
+    static COIGeo *gGood = nil;
+    static CGFloat gGoodW = 0;
+    if (gGood && fabs(gGoodW - lv.bounds.size.width) < 1) {
+        objc_setAssociatedObject(lv, kGeoKey, gGood, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        return gGood;
+    }
     COIGeo *cached = objc_getAssociatedObject(lv, kGeoKey);
     if (cached && CGSizeEqualToSize(cached.listSize, lv.bounds.size)) return cached;
 
@@ -1095,6 +1103,10 @@ static COIGeo *COIMeasure(UIView *lv, NSArray<UIView *> *mov, NSArray<UIView *> 
     g.rows = (rows >= 2 && rows <= 14) ? (NSInteger)rows : 0;
     if (g.iw < 8 || g.ih < 8 || g.px < 20) { gWhy = "measure: bad numbers"; return cached; }
     objc_setAssociatedObject(lv, kGeoKey, g, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (cx.count >= 3 && cy.count >= 2 && g.px > g.cw * 0.9 && g.py > g.ch * 0.9 && lv.bounds.size.width > 200) {
+        gGood = g;
+        gGoodW = lv.bounds.size.width;
+    }
     return g;
 }
 
@@ -1447,7 +1459,7 @@ static void COIApplyView(UIView *iv) {
         if (lab) lab.center = CGPointMake(lab.center.x, ly.doubleValue);
         NSValue *bp = objc_getAssociatedObject(iv, kBadgeKey);
         UIView *bd = bp ? COIBadgeOf(iv) : nil;
-        if (bd) bd.center = bp.CGPointValue;
+        if (bd) { bd.center = bp.CGPointValue; [iv bringSubviewToFront:bd]; }
     } @catch (NSException *e) {
         Note(@"overlay", [NSString stringWithFormat:@"apply exception %@", e.name]);
     }
@@ -1895,10 +1907,18 @@ static BOOL COIStretchedRect(id selfObj, CGRect *out) {
     return YES;
 }
 
+// Folders open / close from a normal square icon: give the animation a square at the top-left of the tile.
+static CGRect COIAnimRect(id selfObj, CGRect r) {
+    id icon = [(SBIconView *)selfObj icon];
+    if (![icon isKindOfClass:NSClassFromString(@"SBFolderIcon")]) return r;
+    CGFloat s = MIN(r.size.width, r.size.height);
+    return CGRectMake(r.origin.x, r.origin.y, s, s);
+}
+
 %group HookFrames
 %hook SBIconView
 - (CGRect)iconImageFrame {
-    CGRect r; if (COIStretchedRect(self, &r)) return r;
+    CGRect r; if (COIStretchedRect(self, &r)) return COIAnimRect(self, r);
     return %orig;
 }
 - (CGRect)_frameForImageView {
@@ -1910,11 +1930,11 @@ static BOOL COIStretchedRect(id selfObj, CGRect *out) {
     return %orig;
 }
 - (CGPoint)iconImageCenter {
-    CGRect r; if (COIStretchedRect(self, &r)) return CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r));
+    CGRect r; if (COIStretchedRect(self, &r)) { r = COIAnimRect(self, r); return CGPointMake(CGRectGetMidX(r), CGRectGetMidY(r)); }
     return %orig;
 }
 - (CGSize)iconImageVisibleSize {
-    CGRect r; if (COIStretchedRect(self, &r)) return r.size;
+    CGRect r; if (COIStretchedRect(self, &r)) return COIAnimRect(self, r).size;
     return %orig;
 }
 %end
@@ -1989,7 +2009,7 @@ static BOOL COIStretchedRect(id selfObj, CGRect *out) {
 
 static void DumpDiagnostics(void) {
     NSMutableString *o = [NSMutableString string];
-    [o appendFormat:@"ColorOSIcons 0.6.0 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
+    [o appendFormat:@"ColorOSIcons 0.6.1 diagnostics\niOS %@, %@\n", [UIDevice currentDevice].systemVersion,
         [UIDevice currentDevice].model];
     [o appendFormat:@"prefs: enabled=%d recolor=%d style=%@ glyphScale=%.2f\n",
         gEnabled, gRestyleOthers, gStyle, gGlyphScale];
@@ -2067,7 +2087,7 @@ static BOOL COIRotateCrashLog(void) {
 }
 
 static void COIInstallCrashLog(void) {
-    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.6.0 ===\n", gResizeActive ? 1 : 0);
+    snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash resizeActive=%d v0.6.1 ===\n", gResizeActive ? 1 : 0);
     gCrashFD = open("/var/mobile/Library/ColorOSIcons/crash.txt", O_WRONLY | O_CREAT | O_APPEND | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
     for (size_t i = 0; i < sizeof(sigs) / sizeof(sigs[0]); i++) signal(sigs[i], COISignalHandler);
