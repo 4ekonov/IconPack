@@ -1,4 +1,4 @@
-// ColorOSIcons 0.11.1 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.11.2 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.11.1"
+#define COI_VERSION "0.11.2"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -66,7 +66,6 @@ static NSMutableSet<NSString *> *gSizes = nil;
 static const char *volatile gStep = "start";
 #define STEP(s) (gStep = (s))
 static NSUInteger gBadgeKills = 0;
-static NSInteger gStarts = 0;
 static NSMutableArray<NSString *> *gDiag = nil;
 static dispatch_queue_t gDiagQ = NULL;
 static BOOL gDiagDirty = NO;
@@ -242,16 +241,18 @@ static NSUInteger Allow(NSUInteger m) { return (m & 2) ? (m | 0x30) : m; }
 %group Size
 %hook SBIconListGridLayoutConfiguration
 - (SBIconImageInfo)iconImageInfo {
+    if (gInfoDepth > 0) return %orig;
     gInfoDepth++;
     SBIconImageInfo info = %orig;
     gInfoDepth--;
-    if (gInfoDepth == 0) {
+    {
         Resize(&info, info.size.width * (gLayoutScale - 1), YES, 0);
         if (info.size.width >= 40) gIconSide = info.size.width;
     }
     return info;
 }
 - (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls {
+    if (gInfoDepth > 0) return %orig;   // the native iconImageInfo asks for class 0: answering with a call back recursed forever
     gInfoDepth++;
     SBIconImageInfo info = %orig;
     CGFloat a0 = [self iconImageInfo].size.width;   // native, because depth > 0
@@ -263,7 +264,7 @@ static NSUInteger Allow(NSUInteger m) { return (m & 2) ? (m | 0x30) : m; }
         info = one;
     }
     gInfoDepth--;
-    if (gInfoDepth != 0 || a0 < 30) return info;
+    if (a0 < 30) return info;
     if (cls == 4 || cls == 5) {
         if (px > 40 && px < 200) gPx = px;
         if (py > 40 && py < 200) gPy = py;
@@ -993,16 +994,15 @@ static void StartGuard(void) {
         WriteText(@"crash inside ColorOSIcons", @".disabled");
         gGuardTripped = YES;
     }
-    // three starts in a row that did not live 45 s = a restart loop, turn the size hooks off
-    NSInteger starts = [[NSString stringWithContentsOfFile:Path(@"starts") encoding:NSUTF8StringEncoding error:nil] integerValue] + 1;
-    WriteText([NSString stringWithFormat:@"%ld", (long)starts], @"starts");
-    gStarts = starts;
-    if (starts >= 3 && !gGuardTripped) {
+    // the previous start did not live 45 s (a stack overflow leaves no crash.txt), turn the size hooks off
+    NSInteger starts = [[NSString stringWithContentsOfFile:Path(@"starts-" @COI_VERSION) encoding:NSUTF8StringEncoding error:nil] integerValue] + 1;
+    WriteText([NSString stringWithFormat:@"%ld", (long)starts], @"starts-" @COI_VERSION);
+    if (starts >= 2 && !gGuardTripped) {
         WriteText(@"restart loop", @".disabled");
         gGuardTripped = YES;
     }
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        [[NSFileManager defaultManager] removeItemAtPath:Path(@"starts") error:nil];
+        [[NSFileManager defaultManager] removeItemAtPath:Path(@"starts-" @COI_VERSION) error:nil];
     });
     snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash v" COI_VERSION " ===\n");
     gCrashFD = open(Path(@"crash.txt").fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
@@ -1019,7 +1019,7 @@ static void StartGuard(void) {
 static void Respring(void) {
     Diag(@"RESPRING");
     dispatch_sync(gDiagQ, ^{ DiagFlushLocked(); });
-    [[NSFileManager defaultManager] removeItemAtPath:Path(@"starts") error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:Path(@"starts-" @COI_VERSION) error:nil];
     UIApplication *app = [UIApplication sharedApplication];
     if ([app respondsToSelector:@selector(_relaunchSpringBoardNow)]) [(NSObject *)app _relaunchSpringBoardNow];
     else exit(0);
@@ -1076,8 +1076,7 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
         Class model = NSClassFromString(@"SBIconListModel");
         BOOL grid = Has(model, @"initWithFolder:gridSize:gridSizeClassSizes:") && Has(model, @"changeGridSizeClassOfContainedIcon:toGridSizeClass:gridCellInfoOptions:")
             && Has(layout, @"iconImageInfoForGridSizeClass:") && Has(layout, @"iconGridSizeClassSizes");
-        // grid data hooks stay on even with the guard tripped, so that saved sizes can be reset to 1x1
-        grid = grid && gStarts < 5;   // last resort against a restart loop
+        grid = grid && !gGuardTripped;
         if (grid) { %init(Grid); %init(Size); }
         else Diag(@"grid hooks not installed");
         if (Has(NSClassFromString(@"SBIconView"), @"touchesBegan:withEvent:")) { %init(Touch); }
