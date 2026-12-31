@@ -1,4 +1,4 @@
-// ColorOSIcons 0.11.2 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.11.3 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.11.2"
+#define COI_VERSION "0.11.3"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -37,6 +37,7 @@ typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index =
 - (id)changeGridSizeClassOfContainedIcon:(id)icon toGridSizeClass:(NSUInteger)c gridCellInfoOptions:(NSUInteger)o;
 - (NSUInteger)gridCellIndexForIcon:(id)icon gridCellInfoOptions:(NSUInteger)o;
 - (NSUInteger)allowedGridSizeClasses;
+- (void)setIcons:(NSArray *)icons gridCellInfoOptions:(NSUInteger)o;
 @end
 @interface NSObject (COIPrivate)
 + (id)sharedInstance;
@@ -602,31 +603,52 @@ static void Toast(UIWindow *w, NSString *text) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [l removeFromSuperview]; });
 }
 
-// Tries the change on a detached copy first: every icon must still fit and widgets must not move.
-static BOOL Fits(SBIconListModel *real, SBIcon *icon, NSUInteger cls) {
-    NSArray *icons = [[real icons] copy];
-    NSUInteger before = [icon gridSizeClass];
-    BOOL ok = YES;
-    @try {
-        SBIconListModel *copy = [[NSClassFromString(@"SBIconListModel") alloc] initWithFolder:nil gridSize:[real gridSize]
-                                                              gridSizeClassSizes:[real iconGridSizeClassSizes]];
-        [copy setAllowedGridSizeClasses:63];
-        for (id i in icons) ok = [copy addIcon:i gridCellInfoOptions:0 mutationOptions:0] && ok;
-        NSMutableArray *pos = [NSMutableArray array];
-        for (id i in icons) [pos addObject:@([copy gridCellIndexForIcon:i gridCellInfoOptions:0])];
-        if (![copy changeGridSizeClassOfContainedIcon:icon toGridSizeClass:cls gridCellInfoOptions:0]) ok = NO;
-        for (NSUInteger k = 0; k < icons.count; k++) {
-            NSUInteger now = [copy gridCellIndexForIcon:icons[k] gridCellInfoOptions:0];
-            if (now == NSNotFound) ok = NO;
-            if ([icons[k] isKindOfClass:NSClassFromString(@"SBWidgetIcon")] && now != [pos[k] unsignedIntegerValue]) ok = NO;
-        }
-    } @catch (NSException *e) {
-        Diag([NSString stringWithFormat:@"ERROR fits %@: %@", e.name, e.reason]);
-        ok = NO;
-    } @finally {
-        [icon setGridSizeClass:before];
+static NSUInteger CellsFor(NSUInteger cls) { return cls == 1 ? 4 : cls == 2 ? 8 : cls == 3 ? 16 : (cls == 4 || cls == 5) ? 2 : 1; }
+
+static NSArray *WidgetCells(SBIconListModel *m) {
+    NSMutableArray *a = [NSMutableArray array];
+    for (id i in [m icons])
+        if ([i isKindOfClass:NSClassFromString(@"SBWidgetIcon")]) [a addObject:@([m gridCellIndexForIcon:i gridCellInfoOptions:0])];
+    return a;
+}
+
+// Every icon still has a cell and every widget is where it was.
+static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets) {
+    for (id i in [m icons]) if ([m gridCellIndexForIcon:i gridCellInfoOptions:0] == NSNotFound) return NO;
+    return [WidgetCells(m) isEqualToArray:widgets];
+}
+
+// Changes the real page, lets other icons move, and puts everything back if that is impossible.
+// (0.11.3 tried it on a copy of the page first and refused even with a free cell.)
+static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
+    NSArray *order = [[m icons] copy];
+    NSUInteger old = [icon gridSizeClass], used = 0;
+    for (id i in order) used += CellsFor([(SBIcon *)i gridSizeClass]);
+    NSUInteger need = used - CellsFor(old) + CellsFor(cls), cap = [m gridSize].columns * [m gridSize].rows;
+    if (need > cap && CellsFor(cls) > CellsFor(old)) {
+        Diag([NSString stringWithFormat:@"NOFIT page full need=%lu cap=%lu", (unsigned long)need, (unsigned long)cap]);
+        return NO;
     }
-    return ok;
+    NSArray *widgets = WidgetCells(m);
+    id res = [m changeGridSizeClassOfContainedIcon:icon toGridSizeClass:cls gridCellInfoOptions:0];
+    if ([icon gridSizeClass] == cls && AllPlaced(m, widgets)) return YES;
+    Diag([NSString stringWithFormat:@"FIT retry class=%lu now=%lu result=%d need=%lu cap=%lu", (unsigned long)cls,
+          (unsigned long)[icon gridSizeClass], res != nil, (unsigned long)need, (unsigned long)cap]);
+    // still the wrong layout: try the icon at earlier places in the order, so that others move after it
+    NSUInteger at = [order indexOfObjectIdenticalTo:icon];
+    if ([icon gridSizeClass] == cls && at != NSNotFound && [m respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) {
+        for (NSInteger k = (NSInteger)at - 1; k >= 0; k--) {
+            NSMutableArray *a = [order mutableCopy];
+            [a removeObjectAtIndex:at];
+            [a insertObject:icon atIndex:(NSUInteger)k];
+            [m setIcons:a gridCellInfoOptions:0];
+            if (AllPlaced(m, widgets)) return YES;
+        }
+    }
+    [m changeGridSizeClassOfContainedIcon:icon toGridSizeClass:old gridCellInfoOptions:0];
+    if ([m respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) [m setIcons:order gridCellInfoOptions:0];
+    Diag(@"NOFIT no arrangement found");
+    return NO;
 }
 
 static void SaveIconState(void) {
@@ -641,18 +663,19 @@ static BOOL Resize_(UIView *list, SBIcon *icon, int shape) {
     SBIconListModel *model = Obj(list, @"model");
     NSUInteger cls = ClassForShape(shape);
     if (!model || [icon gridSizeClass] == cls) return YES;
-    if (!([model allowedGridSizeClasses] & 2) || !Fits(model, icon, cls)) return NO;
+    if (!([model allowedGridSizeClasses] & 2)) return NO;
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:Path(@"IconState.backup.plist")])
         [fm copyItemAtPath:@"/var/mobile/Library/SpringBoard/IconState.plist" toPath:Path(@"IconState.backup.plist") error:nil];
-    id res = [model changeGridSizeClassOfContainedIcon:icon toGridSizeClass:cls gridCellInfoOptions:0];
-    Diag([NSString stringWithFormat:@"RESIZE %@ shape=%d class=%lu result=%d", KeyFor(icon), shape,
-          (unsigned long)[icon gridSizeClass], res != nil]);
+    BOOL done = ChangeOnPage(model, icon, cls);
+    Diag([NSString stringWithFormat:@"RESIZE %@ shape=%d class=%lu done=%d", KeyFor(icon), shape,
+          (unsigned long)[icon gridSizeClass], done]);
+    if (!done) return NO;
     if ([list respondsToSelector:@selector(setIconsNeedLayout)]) [(NSObject *)list setIconsNeedLayout];
     if ([list respondsToSelector:@selector(layoutIconsIfNeeded)]) [(NSObject *)list layoutIconsIfNeeded];
     SaveIconState();
     RefreshAll();
-    return res != nil;
+    return YES;
 }
 
 static void Remember(id icon, int shape) {
