@@ -12,7 +12,7 @@
 			<key>label</key>
 			<string>Основное</string>
 			<key>footerText</key>
-			<string>Изменения применяются после кнопки «Применить».</string>
+			<string>Скрытие кружков и включение твика применяются после респринга.</string>
 		</dict>
 		<dict>
 			<key>defaults</key>
@@ -36,47 +36,19 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>key</key>
-			<string>restyleOthers</string>
+			<string>quickPanel</string>
 			<key>label</key>
-			<string>Перекрашивать иконки</string>
+			<string>Панель при редактировании</string>
 			<key>default</key>
 			<true/>
-		</dict>
-		<dict>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>key</key>
-			<string>style</string>
-			<key>label</key>
-			<string>Тема</string>
-			<key>default</key>
-			<string>auto</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>validTitles</key>
-			<array>
-				<string>Авто</string>
-				<string>Светлая</string>
-				<string>Тёмная</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<string>auto</string>
-				<string>light</string>
-				<string>dark</string>
-			</array>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Масштаб иконки</string>
+			<string>Размер</string>
 			<key>footerText</key>
-			<string>Пока только для обычных иконок и папок 1×1.</string>
+			<string>Меняет размер иконок, папок и виджетов.</string>
 		</dict>
 		<dict>
 			<key>defaults</key>
@@ -100,7 +72,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Масштаб глифа</string>
+			<string>Скрыть названия</string>
 		</dict>
 		<dict>
 			<key>defaults</key>
@@ -108,16 +80,60 @@
 			<key>PostNotification</key>
 			<string>com.coloros.icons/reload</string>
 			<key>cell</key>
-			<string>PSSliderCell</string>
+			<string>PSSwitchCell</string>
 			<key>key</key>
-			<string>glyphScale</string>
+			<string>hideAppLabels</string>
+			<key>label</key>
+			<string>Приложения</string>
 			<key>default</key>
-			<real>1.0</real>
-			<key>min</key>
-			<real>0.5</real>
-			<key>max</key>
-			<real>1.4</real>
-			<key>showValue</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>key</key>
+			<string>hideWidgetLabels</string>
+			<key>label</key>
+			<string>Виджеты</string>
+			<key>default</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>key</key>
+			<string>hideFolderLabels</string>
+			<key>label</key>
+			<string>Папки</string>
+			<key>default</key>
+			<false/>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Уведомления</string>
+		</dict>
+		<dict>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>key</key>
+			<string>hideBadges</string>
+			<key>label</key>
+			<string>Скрыть красные кружки</string>
+			<key>default</key>
 			<true/>
 		</dict>
 		<dict>
@@ -157,6 +173,14 @@
 			<string>Собрать отчёт</string>
 			<key>action</key>
 			<string>makeReport</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Проба размеров + отчёт</string>
+			<key>action</key>
+			<string>sizeProbe</string>
 		</dict>
 		<dict>
 			<key>cell</key>

@@ -1,8 +1,8 @@
 Package: com.coloros.icons
 Name: ColorOSIcons
-Version: 0.9.0
+Version: 0.10.0
 Architecture: iphoneos-arm64
-Description: Recolor for every icon (dark/light, like iOS 18), hidden badges (iOS 16)
+Description: Icon and widget size, hidden labels and badges (iOS 16)
 Maintainer: you
 Author: you
 Section: Tweaks

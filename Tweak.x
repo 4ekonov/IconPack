@@ -1,4 +1,4 @@
-// ColorOSIcons 0.9.0 - base: recolor, hidden badges, settings, diagnostics, crash guard. No resizing yet.
+// ColorOSIcons 0.10.0 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,35 +8,47 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.9.0"
+#define COI_VERSION "0.10.0"
 
-typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
+typedef struct { unsigned short columns, rows; } SBHIconGridSize;
+typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index = size class - 1
 
 @interface SBApplicationIcon : NSObject @end
-@interface SBIcon : NSObject @end
+@interface SBIcon : NSObject
+- (NSUInteger)gridSizeClass;
+- (void)setGridSizeClass:(NSUInteger)c;
+@end
 @interface SBFolderIcon : NSObject @end
 @interface SBIconBadgeView : UIView @end
 @interface SBIconImageView : UIView @end
+@interface SBIconView : UIView @end
 @interface SBRootFolderController : UIViewController @end
-@interface SBHIconManager : NSObject @end
+@interface SBIconListModel : NSObject
+- (instancetype)initWithFolder:(id)folder gridSize:(SBHIconGridSize)size gridSizeClassSizes:(SBHIconGridSizeClassSizes)sizes;
+- (NSArray *)icons;
+- (SBHIconGridSize)gridSize;
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes;
+- (void)setAllowedGridSizeClasses:(NSUInteger)mask;
+- (BOOL)addIcon:(id)icon gridCellInfoOptions:(NSUInteger)o mutationOptions:(NSUInteger)m;
+- (id)changeGridSizeClassOfContainedIcon:(id)icon toGridSizeClass:(NSUInteger)c gridCellInfoOptions:(NSUInteger)o;
+- (NSUInteger)gridCellIndexForIcon:(id)icon gridCellInfoOptions:(NSUInteger)o;
+@end
 @interface NSObject (COIPrivate)
 - (void)_relaunchSpringBoardNow;
+- (CGSize)iconImageSize;
 @end
 
 static NSString *const kDir = @"/var/mobile/Library/ColorOSIcons";
 static NSString *const kReportCopy = @"/var/mobile/Media/Downloads/ColorOSIcons-report.txt";
+static NSString *const kSuite = @"com.coloros.icons";
 
 // ---------- state (declared first: -Werror, use-before-declare) ----------
-static BOOL gEnabled = YES, gRestyle = YES, gGuardTripped = NO;
-static NSString *gStyle = @"auto";
-static CGFloat gGlyphScale = 1.0, gIconScale = 1.0;
+static BOOL gEnabled = YES, gGuardTripped = NO, gProbing = NO;
+static BOOL gHideBadges = YES, gHideApp = NO, gHideWidget = NO, gHideFolder = NO, gQuickPanel = YES;
+static CGFloat gIconScale = 1.0;
 static const char *volatile gStep = "start";
 #define STEP(s) (gStep = (s))
-static NSUInteger gBadgeKills = 0;
-static NSUInteger gHookCalls[3] = {0, 0, 0};      // generate, iconImage, unmasked
-static NSUInteger gRestyled = 0, gKept = 0, gErrors = 0;
-static NSMutableDictionary<NSString *, NSString *> *gResults = nil;   // bundle id -> last verdict
-static NSCache *gCache = nil;
+static NSUInteger gBadgeKills = 0, gWidgetScaled = 0;
 static NSMutableArray<NSString *> *gDiag = nil;
 static dispatch_queue_t gDiagQ = NULL;
 static BOOL gDiagDirty = NO;
@@ -44,7 +56,7 @@ static int gCrashFD = -1;
 static char gCrashHeader[96];
 static NSUncaughtExceptionHandler *gPrevExc = NULL;
 static struct sigaction gPrevAct[32];
-static const void *kDoneKey = &kDoneKey;          // marks images we produced
+static const void *kScaledKey = &kScaledKey, *kHiddenKey = &kHiddenKey;
 
 static NSString *Path(NSString *name) { return [kDir stringByAppendingPathComponent:name]; }
 
@@ -77,170 +89,16 @@ static void Diag(NSString *line) {
 #pragma mark - prefs
 
 static void LoadPrefs(void) {
-    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.coloros.icons"];
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kSuite];
     id v;
-    gEnabled    = (v = [d objectForKey:@"enabled"])       ? [v boolValue] : YES;
-    gRestyle    = (v = [d objectForKey:@"restyleOthers"]) ? [v boolValue] : YES;
-    gGlyphScale = (v = [d objectForKey:@"glyphScale"])    ? [v doubleValue] : 1.0;
-    gIconScale  = (v = [d objectForKey:@"iconScale"])     ? [v doubleValue] : 1.0;
-    if (gGlyphScale < 0.5 || gGlyphScale > 1.4) gGlyphScale = 1.0;
+    gEnabled    = (v = [d objectForKey:@"enabled"])          ? [v boolValue] : YES;
+    gHideBadges = (v = [d objectForKey:@"hideBadges"])       ? [v boolValue] : YES;
+    gHideApp    = [d boolForKey:@"hideAppLabels"];
+    gHideWidget = [d boolForKey:@"hideWidgetLabels"];
+    gHideFolder = [d boolForKey:@"hideFolderLabels"];
+    gQuickPanel = (v = [d objectForKey:@"quickPanel"])       ? [v boolValue] : YES;
+    gIconScale  = (v = [d objectForKey:@"iconScale"])        ? [v doubleValue] : 1.0;
     if (gIconScale < 0.6 || gIconScale > 1.4) gIconScale = 1.0;
-    NSString *s = [d stringForKey:@"style"];
-    gStyle = s.length ? [s copy] : @"auto";
-}
-
-static BOOL IsDark(void) {
-    if ([gStyle isEqualToString:@"dark"]) return YES;
-    if ([gStyle isEqualToString:@"light"]) return NO;
-    return [UIScreen mainScreen].traitCollection.userInterfaceStyle == UIUserInterfaceStyleDark;
-}
-
-#pragma mark - recolor
-
-typedef struct { uint8_t r, g, b, a; } Px;
-
-static inline CGFloat Lum(CGFloat r, CGFloat g, CGFloat b) { return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0; }
-static inline CGFloat Sat(CGFloat r, CGFloat g, CGFloat b) {
-    CGFloat mx = MAX(r, MAX(g, b)), mn = MIN(r, MIN(g, b));
-    return mx <= 0 ? 0 : (mx - mn) / mx;
-}
-static inline CGFloat Dist(CGFloat r, CGFloat g, CGFloat b, CGFloat r2, CGFloat g2, CGFloat b2) {
-    return sqrt((r - r2) * (r - r2) + (g - g2) * (g - g2) + (b - b2) * (b - b2));
-}
-
-// Superellipse n = 5 (the iOS icon shape).
-static CGPathRef CreateIconPath(CGSize size) {
-    CGMutablePathRef path = CGPathCreateMutable();
-    CGFloat a = size.width / 2, b = size.height / 2;
-    for (int i = 0; i <= 360; i++) {
-        CGFloat t = 2 * M_PI * i / 360, c = cos(t), s = sin(t);
-        CGFloat x = a + a * copysign(pow(fabs(c), 0.4), c);
-        CGFloat y = b + b * copysign(pow(fabs(s), 0.4), s);
-        if (i == 0) CGPathMoveToPoint(path, NULL, x, y); else CGPathAddLineToPoint(path, NULL, x, y);
-    }
-    CGPathCloseSubpath(path);
-    return path;
-}
-
-// Returns nil when the icon must stay as it is; `why` gets the reason.
-static UIImage *Restyle(UIImage *orig, SBIconImageInfo info, BOOL dark, BOOL clip, NSString **why) {
-    CGFloat sc = MAX(info.scale, [UIScreen mainScreen].scale);
-    size_t outW = (size_t)ceil(info.size.width * sc), outH = (size_t)ceil(info.size.height * sc);
-    if (outW < 16 || outH < 16 || outW > 1024 || outH > 1024) { *why = @"size out of range"; return nil; }
-    size_t W = outW * 2, H = outH * 2;
-
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef bc = CGBitmapContextCreate(NULL, W, H, 8, W * 4, cs,
-                                            kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
-    CGColorSpaceRelease(cs);
-    if (!bc) { *why = @"no context"; return nil; }
-    CGContextSetInterpolationQuality(bc, kCGInterpolationHigh);
-    CGContextDrawImage(bc, CGRectMake(0, 0, W, H), orig.CGImage);
-    Px *px = (Px *)CGBitmapContextGetData(bc);
-    if (!px) { CGContextRelease(bc); *why = @"no pixels"; return nil; }
-
-    // 1. background = vertical gradient between the averaged top and bottom edge samples
-    size_t in = MAX((size_t)4, W / 40);
-    size_t xs[3] = { W / 4, W / 2, 3 * W / 4 }, ys[3] = { H / 4, H / 2, 3 * H / 4 };
-    Px tp[3], bp[3]; int nt = 0, nb = 0;
-    for (int i = 0; i < 3; i++) {
-        Px p = px[in * W + xs[i]];            if (p.a >= 250) tp[nt++] = p;
-        Px q = px[(H - 1 - in) * W + xs[i]];  if (q.a >= 250) bp[nb++] = q;
-    }
-    if (nt < 2 || nb < 2) { CGContextRelease(bc); *why = @"transparent edges"; return nil; }
-    CGFloat tr = 0, tg = 0, tb = 0, br = 0, bg = 0, bb = 0;
-    for (int i = 0; i < nt; i++) { tr += tp[i].r; tg += tp[i].g; tb += tp[i].b; }
-    for (int i = 0; i < nb; i++) { br += bp[i].r; bg += bp[i].g; bb += bp[i].b; }
-    tr /= nt; tg /= nt; tb /= nt; br /= nb; bg /= nb; bb /= nb;
-
-    // 2. spread of the control points around the model
-    CGFloat maxDev = 0;
-    for (int i = 0; i < nt; i++) maxDev = MAX(maxDev, Dist(tp[i].r, tp[i].g, tp[i].b, tr, tg, tb));
-    for (int i = 0; i < nb; i++) maxDev = MAX(maxDev, Dist(bp[i].r, bp[i].g, bp[i].b, br, bg, bb));
-    for (int i = 0; i < 3; i++) {
-        CGFloat t = (CGFloat)ys[i] / (H - 1);
-        CGFloat er = tr + (br - tr) * t, eg = tg + (bg - tg) * t, eb = tb + (bb - tb) * t;
-        size_t side[2] = { in, W - 1 - in };
-        for (int k = 0; k < 2; k++) {
-            Px p = px[ys[i] * W + side[k]];
-            if (p.a >= 250) maxDev = MAX(maxDev, Dist(p.r, p.g, p.b, er, eg, eb));
-        }
-    }
-    CGFloat ar = (tr + br) / 2, ag = (tg + bg) / 2, ab = (tb + bb) / 2;
-    CGFloat bgLum = Lum(ar, ag, ab), bgSat = Sat(ar, ag, ab);
-    if (maxDev > 34)          { CGContextRelease(bc); *why = [NSString stringWithFormat:@"complex art (dev %.0f)", maxDev]; return nil; }
-    if (dark && bgLum < 0.22) { CGContextRelease(bc); *why = @"already dark"; return nil; }
-    if (!dark && bgLum > 0.88){ CGContextRelease(bc); *why = @"already light"; return nil; }
-
-    BOOL tintWhite = (bgSat > 0.30 && bgLum < 0.88) || (!dark && bgLum < 0.5);
-
-    // 3. key out the background, recolor the glyph
-    for (size_t y = 0; y < H; y++) {
-        CGFloat t = (CGFloat)y / (H - 1);
-        CGFloat er = tr + (br - tr) * t, eg = tg + (bg - tg) * t, eb = tb + (bb - tb) * t;
-        for (size_t x = 0; x < W; x++) {
-            size_t i = y * W + x;
-            Px p = px[i];
-            if (p.a == 0) continue;
-            CGFloat r = p.r, g = p.g, b = p.b;
-            if (p.a < 255) { r = MIN(255, r * 255.0 / p.a); g = MIN(255, g * 255.0 / p.a); b = MIN(255, b * 255.0 / p.a); }
-            CGFloat k = (Dist(r, g, b, er, eg, eb) - 18.0) / (64.0 - 18.0);
-            k = k < 0 ? 0 : (k > 1 ? 1 : k);
-            CGFloat a = k * k * (3 - 2 * k) * (p.a / 255.0);
-            if (tintWhite && Lum(r, g, b) > 0.80 && Sat(r, g, b) < 0.22) { r = ar; g = ag; b = ab; }
-            if (dark && Lum(r, g, b) < 0.25) { r = MIN(255, r + 120); g = MIN(255, g + 120); b = MIN(255, b + 120); }
-            px[i].r = (uint8_t)(r * a); px[i].g = (uint8_t)(g * a); px[i].b = (uint8_t)(b * a); px[i].a = (uint8_t)(a * 255);
-        }
-    }
-    CGImageRef glyph = CGBitmapContextCreateImage(bc);
-    CGContextRelease(bc);
-    if (!glyph) { *why = @"no glyph"; return nil; }
-
-    // 4. compose on the tile
-    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
-    f.scale = sc;
-    f.opaque = NO;
-    UIGraphicsImageRenderer *rd = [[UIGraphicsImageRenderer alloc] initWithSize:info.size format:f];
-    CGFloat gs = gGlyphScale;
-    UIImage *out = [rd imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
-        CGContextRef c = ctx.CGContext;
-        CGContextSetInterpolationQuality(c, kCGInterpolationHigh);
-        if (clip) {
-            CGPathRef p = CreateIconPath(info.size);
-            CGContextAddPath(c, p);
-            CGContextClip(c);
-            CGPathRelease(p);
-        }
-        CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
-        CGFloat dk[8] = { 0.204, 0.208, 0.231, 1,   0.090, 0.090, 0.106, 1 };
-        CGFloat lt[8] = { 1.000, 1.000, 1.000, 1,   0.925, 0.933, 0.949, 1 };
-        CGFloat locs[2] = { 0, 1 };
-        CGGradientRef gr = CGGradientCreateWithColorComponents(rgb, dark ? dk : lt, locs, 2);
-        CGContextDrawLinearGradient(c, gr, CGPointZero, CGPointMake(0, info.size.height), 0);
-        CGGradientRelease(gr);
-        CGColorSpaceRelease(rgb);
-        CGFloat w = info.size.width * gs, h = info.size.height * gs;
-        CGContextTranslateCTM(c, 0, info.size.height);
-        CGContextScaleCTM(c, 1, -1);
-        CGContextDrawImage(c, CGRectMake((info.size.width - w) / 2, (info.size.height - h) / 2, w, h), glyph);
-    }];
-    CGImageRelease(glyph);
-    *why = @"restyled";
-    return out;
-}
-
-// Cheap fingerprint of the source picture, so a changed app icon is not served from our cache.
-static uint32_t Fingerprint(CGImageRef img) {
-    uint8_t buf[8 * 8 * 4] = {0};
-    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
-    CGContextRef c = CGBitmapContextCreate(buf, 8, 8, 8, 32, cs, kCGImageAlphaPremultipliedLast);
-    CGColorSpaceRelease(cs);
-    if (!c) return 0;
-    CGContextDrawImage(c, CGRectMake(0, 0, 8, 8), img);
-    CGContextRelease(c);
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < sizeof(buf); i++) h = (h ^ buf[i]) * 16777619u;
-    return h;
 }
 
 static NSString *StringFrom(id obj, NSString *selName) {
@@ -251,69 +109,103 @@ static NSString *StringFrom(id obj, NSString *selName) {
     return [v isKindOfClass:[NSString class]] ? v : nil;
 }
 
-static UIImage *Process(id icon, UIImage *orig, SBIconImageInfo info, int hook) {
-    @synchronized (gResults) { gHookCalls[hook]++; }
-    if (!gEnabled || !gRestyle || !orig.CGImage || info.size.width < 8 || info.size.height < 8) return orig;
-    if (objc_getAssociatedObject(orig, kDoneKey)) return orig;
-    STEP("restyle");
-    @try {
-        NSString *bid = StringFrom(icon, @"applicationBundleID") ?: StringFrom(icon, @"leafIdentifier");
-        if (!bid.length || [bid isEqualToString:@"com.apple.mobilecal"]) return orig;   // calendar keeps its live date
-        BOOL dark = IsDark(), clip = (hook != 2);
-        NSString *key = [NSString stringWithFormat:@"%@|%.1fx%.1f@%.0f|%d%d|%.2f|%08x", bid, info.size.width,
-                         info.size.height, info.scale, dark, clip, gGlyphScale, Fingerprint(orig.CGImage)];
-        id hit = [gCache objectForKey:key];
-        if (hit) return [hit isKindOfClass:[UIImage class]] ? hit : orig;
-        NSString *why = @"";
-        UIImage *out = Restyle(orig, info, dark, clip, &why);
-        if (out) objc_setAssociatedObject(out, kDoneKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [gCache setObject:(out ?: (id)[NSNull null]) forKey:key];
-        @synchronized (gResults) {
-            if (out) gRestyled++; else gKept++;
-            gResults[bid] = [NSString stringWithFormat:@"%@ %.0fx%.0f hook%d", why, info.size.width, info.size.height, hook];
+static id Obj(id o, NSString *selName) {
+    SEL s = NSSelectorFromString(selName);
+    if (![o respondsToSelector:s]) return nil;
+    NSMethodSignature *sig = [o methodSignatureForSelector:s];
+    if (!sig || sig.methodReturnType[0] != '@') return nil;
+    id (*f)(id, SEL) = (id (*)(id, SEL))[o methodForSelector:s];
+    return f(o, s);
+}
+
+static void Walk(UIView *v, Class cls, NSMutableArray *found) {
+    if ([v isKindOfClass:cls]) [found addObject:v];
+    for (UIView *s in v.subviews) Walk(s, cls, found);
+}
+
+#pragma mark - size and labels
+
+static id Ivar_(id o, const char *name) {
+    Ivar iv = class_getInstanceVariable(object_getClass(o), name);
+    return iv ? object_getIvar(o, iv) : nil;
+}
+
+// Sets or removes only the transform we set ourselves.
+static void SetScale(UIView *v, CGFloat sx, CGFloat sy) {
+    BOOL want = fabs(sx - 1) > 0.005 || fabs(sy - 1) > 0.005;
+    if (want) v.transform = CGAffineTransformMakeScale(sx, sy);
+    else if (objc_getAssociatedObject(v, kScaledKey)) v.transform = CGAffineTransformIdentity;
+    objc_setAssociatedObject(v, kScaledKey, want ? @YES : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void ApplyLabel(UIView *iconView) {
+    id icon = Obj(iconView, @"icon");
+    if (!icon) return;
+    BOOL hide = gHideApp;
+    if ([icon isKindOfClass:NSClassFromString(@"SBWidgetIcon")]) hide = gHideWidget;
+    else if ([icon isKindOfClass:NSClassFromString(@"SBFolderIcon")]) hide = gHideFolder;
+    const char *names[2] = { "_labelView", "_labelAccessoryView" };
+    for (int i = 0; i < 2; i++) {
+        UIView *l = Ivar_(iconView, names[i]);
+        if (![l isKindOfClass:[UIView class]]) continue;
+        if (hide) {
+            l.hidden = YES;
+            objc_setAssociatedObject(l, kHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        } else if (objc_getAssociatedObject(l, kHiddenKey)) {
+            l.hidden = NO;
+            objc_setAssociatedObject(l, kHiddenKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        return out ?: orig;
-    } @catch (NSException *e) {
-        @synchronized (gResults) { gErrors++; }
-        Diag([NSString stringWithFormat:@"ERROR restyle %@: %@", e.name, e.reason]);
-        return orig;
     }
 }
 
-%group Generate
-%hook SBApplicationIcon
-- (UIImage *)generateIconImageWithInfo:(SBIconImageInfo)info { return Process(self, %orig, info, 0); }
-%end
-%end
-
-%group IconImage
-%hook SBApplicationIcon
-- (UIImage *)iconImageWithInfo:(SBIconImageInfo)info { return Process(self, %orig, info, 1); }
-%end
-%end
-
-%group Unmasked
-%hook SBApplicationIcon
-- (UIImage *)unmaskedIconImageWithInfo:(SBIconImageInfo)info { return Process(self, %orig, info, 2); }
-%end
-%end
-
-#pragma mark - icon size (1x1 only; touched only when the slider is not 1.0)
-
-%group IconScale
-%hook SBIconImageView
-- (void)layoutSubviews {
-    %orig;
-    STEP("iconScale");
-    UIView *v = (UIView *)self;
-    CGSize s = v.bounds.size;
-    if (s.width > 20 && s.width <= 100 && fabs(s.width - s.height) < 2)
-        v.transform = CGAffineTransformMakeScale(gIconScale, gIconScale);
+// Edge rule: an n-cell object grows by the same number of points as a 1x1 icon, a0 * (s - 1).
+static void ApplyWidgetScale(UIView *iconView) {
+    if (gGuardTripped || ![Obj(iconView, @"icon") isKindOfClass:NSClassFromString(@"SBWidgetIcon")]) return;
+    UIView *list = iconView.superview;
+    if (![NSStringFromClass([list class]) isEqualToString:@"SBIconListView"]) return;
+    UIViewController *vc = Obj(iconView, @"customIconImageViewController");
+    UIView *content = vc.isViewLoaded ? vc.view : Ivar_(iconView, "_iconImageView");
+    while (content && content.superview != iconView) content = content.superview;
+    if (!content) return;
+    CGFloat w = content.bounds.size.width, h = content.bounds.size.height;
+    if (w < 100 || h < 100) return;
+    CGFloat a0 = [list respondsToSelector:@selector(iconImageSize)] ? [(NSObject *)list iconImageSize].width : 64;
+    if (a0 < 40 || a0 > 100) a0 = 64;
+    CGFloat d = a0 * (gIconScale - 1);
+    SetScale(content, (w + d) / w, (h + d) / h);
+    gWidgetScaled++;
 }
+
+static void ApplyIconScale(UIView *v) {
+    CGSize s = v.bounds.size;
+    if (gGuardTripped || s.width <= 20 || s.width > 100 || fabs(s.width - s.height) >= 2) return;
+    SetScale(v, gIconScale, gIconScale);
+}
+
+static void RefreshTree(UIView *v) {
+    if ([v isKindOfClass:NSClassFromString(@"SBIconView")] || [v isKindOfClass:NSClassFromString(@"SBIconImageView")])
+        [v setNeedsLayout];
+    for (UIView *s in v.subviews) RefreshTree(s);
+}
+
+static void RefreshAll(void) {
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) RefreshTree(w);
+    }
+}
+
+%group Size
+%hook SBIconImageView
+- (void)layoutSubviews { %orig; STEP("iconScale"); ApplyIconScale((UIView *)self); }
+%end
+%hook SBIconView
+- (void)layoutSubviews { %orig; STEP("iconView"); ApplyLabel((UIView *)self); ApplyWidgetScale((UIView *)self); }
+- (void)didMoveToWindow { %orig; [(UIView *)self setNeedsLayout]; }
 %end
 %end
 
-#pragma mark - notification badges: always hidden
+#pragma mark - notification badges
 
 static void KillBadge(UIView *b) {
     if (!b.hidden) b.hidden = YES;
@@ -388,20 +280,6 @@ static NSString *Get(id obj, NSString *selName) {
     } @catch (NSException *e) {
         return [@"exception " stringByAppendingString:e.name];
     }
-}
-
-static id Obj(id o, NSString *selName) {
-    SEL s = NSSelectorFromString(selName);
-    if (![o respondsToSelector:s]) return nil;
-    NSMethodSignature *sig = [o methodSignatureForSelector:s];
-    if (!sig || sig.methodReturnType[0] != '@') return nil;
-    id (*f)(id, SEL) = (id (*)(id, SEL))[o methodForSelector:s];
-    return f(o, s);
-}
-
-static void Walk(UIView *v, Class cls, NSMutableArray *found) {
-    if ([v isKindOfClass:cls]) [found addObject:v];
-    for (UIView *s in v.subviews) Walk(s, cls, found);
 }
 
 static void Snapshot(NSString *reason) {
@@ -489,20 +367,186 @@ static void Probe(void) {
     WriteText(o, @"debug.txt");
 }
 
+#pragma mark - quick panel
+
+@interface COIPanel : UIView
+@property (nonatomic, strong) UIVisualEffectView *card;
+@property (nonatomic, strong) UIButton *handle;
+@property (nonatomic, strong) UISlider *slider;
+@property (nonatomic, strong) UILabel *value;
+@property (nonatomic, strong) UISwitch *names;
+@end
+
+@implementation COIPanel
+- (UILabel *)label:(NSString *)text frame:(CGRect)f {
+    UILabel *l = [[UILabel alloc] initWithFrame:f];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
+    [self.card.contentView addSubview:l];
+    return l;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    if (!(self = [super initWithFrame:frame])) return nil;
+    CGFloat w = frame.size.width;
+    _card = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemMaterial]];
+    _card.frame = CGRectMake(0, 26, w, frame.size.height - 26);
+    _card.layer.cornerRadius = 22;
+    _card.clipsToBounds = YES;
+    [self addSubview:_card];
+    _handle = [UIButton buttonWithType:UIButtonTypeCustom];
+    _handle.frame = CGRectMake(w / 2 - 40, 0, 80, 26);
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(20, 10, 40, 6)];
+    bar.backgroundColor = [UIColor whiteColor];
+    bar.layer.cornerRadius = 3;
+    bar.userInteractionEnabled = NO;
+    [_handle addSubview:bar];
+    [_handle addTarget:self action:@selector(toggle) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:_handle];
+
+    [self label:@"Размер" frame:CGRectMake(18, 14, 80, 30)];
+    _slider = [[UISlider alloc] initWithFrame:CGRectMake(92, 14, w - 164, 30)];
+    _slider.minimumValue = 0.6;
+    _slider.maximumValue = 1.4;
+    _slider.value = gIconScale;
+    [_slider addTarget:self action:@selector(slide) forControlEvents:UIControlEventValueChanged];
+    [_card.contentView addSubview:_slider];
+    _value = [self label:@"" frame:CGRectMake(w - 62, 14, 50, 30)];
+    [self label:@"Скрыть названия" frame:CGRectMake(18, 56, 180, 31)];
+    _names = [[UISwitch alloc] initWithFrame:CGRectMake(w - 69, 56, 51, 31)];
+    _names.on = gHideApp && gHideWidget && gHideFolder;
+    [_names addTarget:self action:@selector(switchNames) forControlEvents:UIControlEventValueChanged];
+    [_card.contentView addSubview:_names];
+    UIButton *apply = [UIButton buttonWithType:UIButtonTypeSystem];
+    apply.frame = CGRectMake(18, 100, w - 36, 36);
+    [apply setTitle:@"Применить" forState:UIControlStateNormal];
+    apply.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    [apply addTarget:self action:@selector(apply) forControlEvents:UIControlEventTouchUpInside];
+    [_card.contentView addSubview:apply];
+    [self showValue];
+    return self;
+}
+- (void)showValue { self.value.text = [NSString stringWithFormat:@"%.2f", self.slider.value]; }
+- (void)slide { gIconScale = self.slider.value; [self showValue]; RefreshAll(); }
+- (void)switchNames { gHideApp = gHideWidget = gHideFolder = self.names.on; RefreshAll(); }
+- (void)apply {
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kSuite];
+    [d setDouble:gIconScale forKey:@"iconScale"];
+    [d setBool:gHideApp forKey:@"hideAppLabels"];
+    [d setBool:gHideWidget forKey:@"hideWidgetLabels"];
+    [d setBool:gHideFolder forKey:@"hideFolderLabels"];
+    [d synchronize];
+    Diag([NSString stringWithFormat:@"PANEL apply scale=%.2f", gIconScale]);
+    [self setCollapsed:YES];
+}
+- (void)setCollapsed:(BOOL)c {
+    CGFloat H = self.superview.bounds.size.height, bottom = self.superview.safeAreaInsets.bottom;
+    CGRect f = self.frame;
+    f.origin.y = c ? H - 26 : H - f.size.height - MAX(bottom, 8);
+    self.card.hidden = c;
+    self.frame = f;
+    self.tag = c;
+}
+- (void)toggle { [self setCollapsed:!self.tag]; }
+// Only the handle and the card take touches.
+- (BOOL)pointInside:(CGPoint)p withEvent:(UIEvent *)e {
+    return CGRectContainsPoint(self.handle.frame, p) || (!self.card.hidden && CGRectContainsPoint(self.card.frame, p));
+}
+@end
+
+static COIPanel *gPanel = nil;
+
+static void ShowPanel(UIViewController *vc, BOOL show) {
+    BOOL wasShown = gPanel != nil;
+    [gPanel removeFromSuperview];
+    gPanel = nil;
+    if (!show) {
+        if (wasShown) { LoadPrefs(); RefreshAll(); }   // drop changes that were not applied
+        return;
+    }
+    UIWindow *win = vc.view.window;
+    if (!gQuickPanel || !win) return;
+    gPanel = [[COIPanel alloc] initWithFrame:CGRectMake(10, 0, win.bounds.size.width - 20, 172)];
+    [win addSubview:gPanel];
+    [gPanel setCollapsed:YES];
+}
+
+#pragma mark - size probe (works on a detached copy of a page, the real layout is not touched)
+
+static void SizeProbe(void) {
+    STEP("sizeProbe");
+    NSMutableString *o = [NSMutableString stringWithFormat:@"size probe %s\n", COI_VERSION];
+    @try {
+        Class lvc = NSClassFromString(@"SBIconListView"), mc = NSClassFromString(@"SBIconListModel");
+        NSMutableArray *lists = [NSMutableArray array];
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) if (lvc) Walk(w, lvc, lists);
+        }
+        SBIconListModel *real = nil;
+        BOOL realHasWidget = NO;
+        for (UIView *lv in lists) {
+            if (![NSStringFromClass([lv class]) isEqualToString:@"SBIconListView"]) continue;
+            SBIconListModel *m = Obj(lv, @"model");
+            BOOL widget = NO;
+            for (id i in [m icons]) if ([i isKindOfClass:NSClassFromString(@"SBWidgetIcon")]) widget = YES;
+            if ([m icons].count && (!real || (widget && !realHasWidget))) { real = m; realHasWidget = widget; }
+        }
+        if (!real || !mc) [o appendString:@"no page found\n"];
+        else {
+            NSArray *icons = [[real icons] copy];
+            SBIcon *test = nil;
+            for (id i in icons) if ([i isKindOfClass:NSClassFromString(@"SBApplicationIcon")]) { test = i; break; }
+            SBHIconGridSizeClassSizes sizes = [real iconGridSizeClassSizes];
+            sizes.s[3] = (SBHIconGridSize){2, 1};   // class 4
+            sizes.s[4] = (SBHIconGridSize){1, 2};   // class 5
+            NSUInteger classes[3] = {1, 4, 5};
+            for (int t = 0; test && t < 3; t++) {
+                NSUInteger before = [test gridSizeClass];
+                gProbing = YES;
+                @try {
+                    SBIconListModel *copy = [[mc alloc] initWithFolder:nil gridSize:[real gridSize] gridSizeClassSizes:sizes];
+                    [copy setAllowedGridSizeClasses:63];
+                    NSUInteger added = 0;
+                    for (id i in icons) added += [copy addIcon:i gridCellInfoOptions:0 mutationOptions:0];
+                    NSMutableArray *pos = [NSMutableArray array];
+                    for (id i in icons) [pos addObject:@([copy gridCellIndexForIcon:i gridCellInfoOptions:0])];
+                    id res = [copy changeGridSizeClassOfContainedIcon:test toGridSizeClass:classes[t] gridCellInfoOptions:0];
+                    [o appendFormat:@"\nclass %lu: added %lu/%lu result=%@ testClass=%lu\n", (unsigned long)classes[t],
+                        (unsigned long)added, (unsigned long)icons.count, res ? NSStringFromClass([res class]) : @"nil",
+                        (unsigned long)[test gridSizeClass]];
+                    for (NSUInteger k = 0; k < icons.count; k++) {
+                        id i = icons[k];
+                        [o appendFormat:@"  %@%@ class=%@ cell %@ -> %lu\n", i == test ? @"TEST " : @"",
+                            StringFrom(i, @"applicationBundleID") ?: StringFrom(i, @"displayName"), Get(i, @"gridSizeClass"),
+                            pos[k], (unsigned long)[copy gridCellIndexForIcon:i gridCellInfoOptions:0]];
+                    }
+                } @catch (NSException *e) {
+                    [o appendFormat:@"\nclass %lu exception %@: %@\n", (unsigned long)classes[t], e.name, e.reason];
+                } @finally {
+                    [test setGridSizeClass:before];
+                    gProbing = NO;
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        [o appendFormat:@"probe exception %@: %@\n", e.name, e.reason];
+    }
+    WriteText(o, @"sizeprobe.txt");
+}
+
+%group ProbeSupport
+%hook SBApplicationIcon
+- (NSUInteger)supportedGridSizeClasses { return gProbing ? 63 : %orig; }
+%end
+%end
+
 static void BuildReport(void) {
     dispatch_sync(gDiagQ, ^{ DiagFlushLocked(); });
     NSMutableString *o = [NSMutableString stringWithFormat:@"##### ColorOSIcons report %s #####\n%@\niOS %@\n",
         COI_VERSION, [NSDate date], [UIDevice currentDevice].systemVersion];
-    [o appendFormat:@"enabled=%d recolor=%d style=%@ dark=%d glyph=%.2f iconScale=%.2f guardTripped=%d\n",
-        gEnabled, gRestyle, gStyle, IsDark(), gGlyphScale, gIconScale, gGuardTripped];
-    @synchronized (gResults) {
-        [o appendFormat:@"hook calls: generate=%lu iconImage=%lu unmasked=%lu\nrestyled=%lu kept=%lu errors=%lu badgesHidden=%lu\n",
-            (unsigned long)gHookCalls[0], (unsigned long)gHookCalls[1], (unsigned long)gHookCalls[2],
-            (unsigned long)gRestyled, (unsigned long)gKept, (unsigned long)gErrors, (unsigned long)gBadgeKills];
-        [o appendString:@"\n----- icons -----\n"];
-        for (NSString *k in [gResults.allKeys sortedArrayUsingSelector:@selector(compare:)])
-            [o appendFormat:@"%@: %@\n", k, gResults[k]];
-    }
+    [o appendFormat:@"enabled=%d iconScale=%.2f hideBadges=%d hideLabels app=%d widget=%d folder=%d panel=%d guardTripped=%d\n",
+        gEnabled, gIconScale, gHideBadges, gHideApp, gHideWidget, gHideFolder, gQuickPanel, gGuardTripped];
+    [o appendFormat:@"badgesHidden=%lu widgetScale=%lu\n", (unsigned long)gBadgeKills, (unsigned long)gWidgetScaled];
     NSArray *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:kDir error:nil];
     for (NSString *f in [files sortedArrayUsingSelector:@selector(compare:)]) {
         if (![f hasSuffix:@".txt"] || [f isEqualToString:@"report.txt"]) continue;
@@ -515,7 +559,7 @@ static void BuildReport(void) {
         Diag([NSString stringWithFormat:@"ERROR report copy: %@", err.localizedDescription]);
 }
 
-#pragma mark - event hooks (logging only)
+#pragma mark - event hooks
 
 %group Editing
 %hook SBRootFolderController
@@ -523,20 +567,7 @@ static void BuildReport(void) {
     %orig;
     STEP("setEditing");
     Diag([NSString stringWithFormat:@"EDITING %d", editing]);
-}
-%end
-%end
-
-%group Taps
-%hook SBHIconManager
-- (void)iconTapped:(id)iconView {
-    STEP("iconTapped");
-    id icon = Obj(iconView, @"icon");
-    if ([icon isKindOfClass:NSClassFromString(@"SBFolderIcon")]) {
-        Diag(@"FOLDER open");
-        SnapshotLater(@"folderopen", 1.0);
-    }
-    %orig;
+    ShowPanel((UIViewController *)self, editing);
 }
 %end
 %end
@@ -568,25 +599,28 @@ static void ExceptionHandler(NSException *e) {
     if (gPrevExc) gPrevExc(e);
 }
 
+// Ours only if our dylib is near the top of the crash stack, not merely somewhere below system code.
+static BOOL CrashIsOurs(NSString *log) {
+    for (NSString *line in [log componentsSeparatedByString:@"\n"]) {
+        NSArray *p = [line componentsSeparatedByCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (p.count && [p[0] length] && [[NSCharacterSet decimalDigitCharacterSet] characterIsMember:[p[0] characterAtIndex:0]]
+            && [p[0] integerValue] < 6 && [line containsString:@"ColorOSIcons.dylib"]) return YES;
+    }
+    return NO;
+}
+
 static void StartGuard(void) {
     NSFileManager *fm = [NSFileManager defaultManager];
-    NSData *d = [NSData dataWithContentsOfFile:Path(@"crash.txt")];
-    BOOL crashed = d.length > 0, ours = NO;
-    if (crashed) {
-        NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-        ours = [s containsString:@"ColorOSIcons.dylib"];
+    NSString *s = [NSString stringWithContentsOfFile:Path(@"crash.txt") encoding:NSUTF8StringEncoding error:nil];
+    if (s.length) {
         [fm removeItemAtPath:Path(@"crash_saved.txt") error:nil];
         [fm moveItemAtPath:Path(@"crash.txt") toPath:Path(@"crash_saved.txt") error:nil];
     }
     gGuardTripped = [fm fileExistsAtPath:Path(@".disabled")];
-    if (!gGuardTripped && (ours || (crashed && [fm fileExistsAtPath:Path(@".starting")]))) {
-        WriteText(ours ? @"crash inside ColorOSIcons" : @"crash during previous start", @".disabled");
+    if (!gGuardTripped && s.length && CrashIsOurs(s)) {
+        WriteText(@"crash inside ColorOSIcons", @".disabled");
         gGuardTripped = YES;
     }
-    WriteText(@"1", @".starting");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 45 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-        [[NSFileManager defaultManager] removeItemAtPath:Path(@".starting") error:nil];
-    });
     snprintf(gCrashHeader, sizeof(gCrashHeader), "=== crash v" COI_VERSION " ===\n");
     gCrashFD = open(Path(@"crash.txt").fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     int sigs[] = { SIGABRT, SIGSEGV, SIGBUS, SIGILL, SIGTRAP };
@@ -598,8 +632,6 @@ static void StartGuard(void) {
     gPrevExc = NSGetUncaughtExceptionHandler();
     NSSetUncaughtExceptionHandler(&ExceptionHandler);
 }
-
-#pragma mark - init
 
 static void Respring(void) {
     Diag(@"RESPRING");
@@ -614,23 +646,31 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
 
 %ctor {
     @autoreleasepool {
-        [[NSFileManager defaultManager] createDirectoryAtPath:kDir withIntermediateDirectories:YES attributes:nil error:nil];
+        NSFileManager *fm = [NSFileManager defaultManager];
+        [fm createDirectoryAtPath:kDir withIntermediateDirectories:YES attributes:nil error:nil];
+        // leftovers of old versions that polluted the report
+        for (NSString *n in @[@"overlay.txt", @"snapshot_pass.txt", @".starting"]) [fm removeItemAtPath:Path(n) error:nil];
+        NSString *old = [NSString stringWithContentsOfFile:Path(@"crash_saved.txt") encoding:NSUTF8StringEncoding error:nil];
+        if ([old containsString:@"v0.8."]) [fm removeItemAtPath:Path(@"crash_saved.txt") error:nil];
         gDiag = [NSMutableArray array];
         gDiagQ = dispatch_queue_create("com.coloros.icons.diag", DISPATCH_QUEUE_SERIAL);
-        gResults = [NSMutableDictionary dictionary];
-        gCache = [NSCache new];
-        gCache.countLimit = 600;
         LoadPrefs();
         StartGuard();
-        Diag([NSString stringWithFormat:@"START " COI_VERSION " enabled=%d style=%@ guardTripped=%d iOS %@",
-              gEnabled, gStyle, gGuardTripped, [UIDevice currentDevice].systemVersion]);
+        Diag([NSString stringWithFormat:@"START " COI_VERSION " enabled=%d guardTripped=%d iOS %@",
+              gEnabled, gGuardTripped, [UIDevice currentDevice].systemVersion]);
 
-        // Settings buttons work even when the tweak is switched off.
         int token;
-        notify_register_dispatch("com.coloros.icons/reload", &token, dispatch_get_main_queue(), ^(int t) { LoadPrefs(); });
+        notify_register_dispatch("com.coloros.icons/reload", &token, dispatch_get_main_queue(), ^(int t) { LoadPrefs(); RefreshAll(); });
         notify_register_dispatch("com.coloros.icons/respring", &token, dispatch_get_main_queue(), ^(int t) { Respring(); });
         notify_register_dispatch("com.coloros.icons/report", &token, dispatch_get_main_queue(), ^(int t) {
             Diag(@"REPORT requested");
+            Probe();
+            Snapshot(@"manual");
+            BuildReport();
+        });
+        notify_register_dispatch("com.coloros.icons/probe", &token, dispatch_get_main_queue(), ^(int t) {
+            Diag(@"SIZE PROBE requested");
+            if (gEnabled && !gGuardTripped) SizeProbe();
             Probe();
             Snapshot(@"manual");
             BuildReport();
@@ -639,10 +679,7 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
             uint64_t st = 0;
             notify_get_state(t, &st);
             Diag([NSString stringWithFormat:@"LOCKSTATE %llu", st]);
-            if (st == 0) { SnapshotLater(@"unlock", 1.5); SnapshotLater(@"unlock_late", 6.0); }
-        });
-        notify_register_dispatch("com.apple.springboard.lockcomplete", &token, dispatch_get_main_queue(), ^(int t) {
-            Diag(@"LOCKCOMPLETE");
+            if (st == 0) SnapshotLater(@"unlock", 1.5);
         });
         SnapshotLater(@"start", 12.0);
 
@@ -650,18 +687,14 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
 
         Class app = NSClassFromString(@"SBApplicationIcon");
         Class icon = NSClassFromString(@"SBIcon"), folder = NSClassFromString(@"SBFolderIcon");
-        BOOL g = Has(app, @"generateIconImageWithInfo:"), i = Has(app, @"iconImageWithInfo:"),
-             u = Has(app, @"unmaskedIconImageWithInfo:");
-        if (g) { %init(Generate); }
-        if (i) { %init(IconImage); }
-        if (u) { %init(Unmasked); }
-        if (NSClassFromString(@"SBIconBadgeView")) { %init(BadgeView); }
-        if (Has(icon, @"badgeNumberOrString")) { %init(BadgeIcon); }
-        if (Has(app, @"badgeNumberOrString")) { %init(BadgeApp); }
-        if (Has(folder, @"badgeNumberOrString")) { %init(BadgeFolder); }
-        if (fabs(gIconScale - 1.0) >= 0.01 && NSClassFromString(@"SBIconImageView")) { %init(IconScale); }
+        if (NSClassFromString(@"SBIconImageView") && NSClassFromString(@"SBIconView")) { %init(Size); }
+        if (gHideBadges) {
+            if (NSClassFromString(@"SBIconBadgeView")) { %init(BadgeView); }
+            if (Has(icon, @"badgeNumberOrString")) { %init(BadgeIcon); }
+            if (Has(app, @"badgeNumberOrString")) { %init(BadgeApp); }
+            if (Has(folder, @"badgeNumberOrString")) { %init(BadgeFolder); }
+        }
+        if (Has(app, @"supportedGridSizeClasses")) { %init(ProbeSupport); }
         if (Has(NSClassFromString(@"SBRootFolderController"), @"setEditing:animated:")) { %init(Editing); }
-        if (Has(NSClassFromString(@"SBHIconManager"), @"iconTapped:")) { %init(Taps); }
-        Diag([NSString stringWithFormat:@"HOOKS generate=%d iconImage=%d unmasked=%d", g, i, u]);
     }
 }

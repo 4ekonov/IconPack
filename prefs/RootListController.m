@@ -39,6 +39,13 @@ static NSString *const kReport = @"/var/mobile/Media/Downloads/ColorOSIcons-repo
     });
 }
 
+- (void)sizeProbe {
+    notify_post("com.coloros.icons/probe");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [self reloadSpecifiers];
+    });
+}
+
 - (void)applyAndRespring {
     [self.view endEditing:YES];
     notify_post("com.coloros.icons/respring");
