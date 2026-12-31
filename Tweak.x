@@ -1,4 +1,4 @@
-// ColorOSIcons 0.11.3 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.11.4 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.11.3"
+#define COI_VERSION "0.11.4"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -59,6 +59,8 @@ static NSString *const kSuite = @"com.coloros.icons";
 static BOOL gEnabled = YES, gGuardTripped = NO, gResize = YES, gQuickLaunch = YES, gEditing = NO;
 static CGFloat gPx = 95.33, gPy = 105.0, gIconSide = 64.0;
 static CGPoint gTouch;
+static __weak id gAnimIcon = nil;   // the icon whose size has just changed
+static CGSize gAnimFrom;
 static BOOL gHideBadges = YES, gHideApp = NO, gHideWidget = NO, gHideFolder = NO, gQuickPanel = YES;
 static CGFloat gIconScale = 1.0;      // value shown in the UI
 static CGFloat gLayoutScale = 1.0;    // value the layout was built with; changes only on respring
@@ -561,10 +563,29 @@ static UIView *MakeTile(id icon, int shape, CGRect frame, NSMutableArray *rects,
     return tile;
 }
 
+static void Spring(void (^changes)(void)) {
+    [UIView animateWithDuration:0.35 delay:0 usingSpringWithDamping:0.8 initialSpringVelocity:0
+                        options:UIViewAnimationOptionAllowUserInteraction animations:changes completion:nil];
+}
+
+// Grows (or shrinks) v from the old size to its own, keeping the top left corner.
+static void Morph(UIView *v, CGSize from) {
+    CGSize to = v.bounds.size;
+    if (to.width < 1 || to.height < 1) return;
+    v.transform = CGAffineTransformMake(from.width / to.width, 0, 0, from.height / to.height,
+                                        (from.width - to.width) / 2, (from.height - to.height) / 2);
+    Spring(^{ v.transform = CGAffineTransformIdentity; });
+}
+
 static void ApplyTile(UIView *iv) {
     id icon = Obj(iv, @"icon");
     int shape = IsResizable(icon) ? ShapeForClass([(SBIcon *)icon gridSizeClass]) : 1;
-    if (shape == 1 || !gResize || gGuardTripped) { ClearTile(iv); return; }
+    if (shape == 1 || !gResize || gGuardTripped) {
+        ClearTile(iv);
+        UIView *img = Ivar_(iv, "_iconImageView");
+        if (icon && icon == gAnimIcon && img) { gAnimIcon = nil; Morph(img, gAnimFrom); }
+        return;
+    }
     CGSize z = ShapeSize(shape);
     CGRect frame = CGRectMake((iv.bounds.size.width - z.width) / 2, 0, z.width, z.height);
     NSMutableString *sig = [NSMutableString stringWithFormat:@"%@|%d|%@", KeyFor(icon), shape, NSStringFromCGRect(frame)];
@@ -582,6 +603,7 @@ static void ApplyTile(UIView *iv) {
         Diag([NSString stringWithFormat:@"TILE %@ shape=%d view=%@ tile=%@", KeyFor(icon), shape,
               NSStringFromCGRect(iv.frame), NSStringFromCGRect(frame)]);
     }
+    if (icon == gAnimIcon) { gAnimIcon = nil; Morph(tile, gAnimFrom); }
     UIView *native = Ivar_(iv, "_iconImageView");
     native.alpha = 0;
     objc_setAssociatedObject(iv, kDimKey, native, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -619,7 +641,7 @@ static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets) {
 }
 
 // Changes the real page, lets other icons move, and puts everything back if that is impossible.
-// (0.11.3 tried it on a copy of the page first and refused even with a free cell.)
+// (0.11.4 tried it on a copy of the page first and refused even with a free cell.)
 static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
     NSArray *order = [[m icons] copy];
     NSUInteger old = [icon gridSizeClass], used = 0;
@@ -667,7 +689,12 @@ static BOOL Resize_(UIView *list, SBIcon *icon, int shape) {
     NSFileManager *fm = [NSFileManager defaultManager];
     if (![fm fileExistsAtPath:Path(@"IconState.backup.plist")])
         [fm copyItemAtPath:@"/var/mobile/Library/SpringBoard/IconState.plist" toPath:Path(@"IconState.backup.plist") error:nil];
+    NSMapTable *centers = [NSMapTable strongToStrongObjectsMapTable];
+    for (UIView *v in list.subviews) [centers setObject:[NSValue valueWithCGPoint:v.center] forKey:v];
+    gAnimFrom = ShapeSize(ShapeForClass([icon gridSizeClass]));
+    gAnimIcon = icon;
     BOOL done = ChangeOnPage(model, icon, cls);
+    if (!done) gAnimIcon = nil;
     Diag([NSString stringWithFormat:@"RESIZE %@ shape=%d class=%lu done=%d", KeyFor(icon), shape,
           (unsigned long)[icon gridSizeClass], done]);
     if (!done) return NO;
@@ -675,6 +702,14 @@ static BOOL Resize_(UIView *list, SBIcon *icon, int shape) {
     if ([list respondsToSelector:@selector(layoutIconsIfNeeded)]) [(NSObject *)list layoutIconsIfNeeded];
     SaveIconState();
     RefreshAll();
+    // the other icons glide from their old places
+    for (UIView *v in list.subviews) {
+        NSValue *was = [centers objectForKey:v];
+        CGPoint to = v.center;
+        if (!was || CGPointEqualToPoint([was CGPointValue], to)) continue;
+        v.center = [was CGPointValue];
+        Spring(^{ v.center = to; });
+    }
     return YES;
 }
 
@@ -786,7 +821,7 @@ static void ApplyHandle(UIView *iv) {
         return;
     }
     CGSize z = ShapeSize(ShapeForClass([(SBIcon *)icon gridSizeClass]));
-    CGRect f = CGRectMake((iv.bounds.size.width + z.width) / 2 - 22, z.height - 22, 44, 44);
+    CGRect f = CGRectMake((iv.bounds.size.width + z.width) / 2 - 36, z.height - 36, 72, 72);
     if (!h) {
         h = [[COIHandle alloc] initWithFrame:f];
         h.iconView = iv;
@@ -801,6 +836,12 @@ static void ApplyHandle(UIView *iv) {
 
 %group Touch
 %hook SBIconView
+// the arc's area reaches outside the icon, so it has to be offered to touches explicitly
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)event {
+    UIView *h = objc_getAssociatedObject(self, kHandleKey);
+    if (h && !h.hidden && CGRectContainsPoint(h.frame, p)) return h;
+    return %orig;
+}
 - (void)touchesBegan:(NSSet *)touches withEvent:(UIEvent *)event {
     gTouch = [(UITouch *)[touches anyObject] locationInView:(UIView *)self];
     %orig;
@@ -818,7 +859,10 @@ static void ApplyHandle(UIView *iv) {
         for (NSUInteger i = 0; i < rects.count && i < ids.count; i++) {
             if (![ids[i] length] || !CGRectContainsPoint([rects[i] CGRectValue], gTouch)) continue;
             Diag([NSString stringWithFormat:@"QUICKLAUNCH %@", ids[i]]);
-            [[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace] openApplicationWithBundleID:ids[i]];
+            NSString *bid = ids[i];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                [[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace] openApplicationWithBundleID:bid];
+            });
             return;
         }
     }
