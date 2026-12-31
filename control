@@ -1,6 +1,6 @@
 Package: com.coloros.icons
 Name: ColorOSIcons
-Version: 0.10.0
+Version: 0.11.1
 Architecture: iphoneos-arm64
 Description: Icon and widget size, hidden labels and badges (iOS 16)
 Maintainer: you
