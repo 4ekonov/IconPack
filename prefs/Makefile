@@ -1,7 +1,6 @@
 include $(THEOS)/makefiles/common.mk
 
 BUNDLE_NAME = ColorOSIconsPrefs
-
 ColorOSIconsPrefs_FILES = RootListController.m
 ColorOSIconsPrefs_FRAMEWORKS = UIKit
 ColorOSIconsPrefs_PRIVATE_FRAMEWORKS = Preferences

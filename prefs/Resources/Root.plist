@@ -11,113 +11,55 @@
 			<string>PSGroupCell</string>
 			<key>label</key>
 			<string>Основное</string>
+			<key>footerText</key>
+			<string>Изменения применяются после кнопки «Применить».</string>
 		</dict>
 		<dict>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Включить твик</string>
 			<key>key</key>
 			<string>enabled</string>
+			<key>label</key>
+			<string>Включить твик</string>
 			<key>default</key>
 			<true/>
+		</dict>
+		<dict>
 			<key>defaults</key>
 			<string>com.coloros.icons</string>
 			<key>PostNotification</key>
 			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
 			<key>cell</key>
 			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Панель темы и размера при редактировании экрана</string>
 			<key>key</key>
-			<string>quickPanel</string>
+			<string>restyleOthers</string>
+			<key>label</key>
+			<string>Перекрашивать иконки</string>
 			<key>default</key>
 			<true/>
+		</dict>
+		<dict>
 			<key>defaults</key>
 			<string>com.coloros.icons</string>
 			<key>PostNotification</key>
 			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Запуск приложений из папки без открытия</string>
-			<key>key</key>
-			<string>folderQuickLaunch</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Размеры иконок и папок (тянуть за дугу в режиме редактирования)</string>
-			<key>key</key>
-			<string>resizeEnabled</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
 			<key>cell</key>
 			<string>PSLinkListCell</string>
-			<key>label</key>
-			<string>Способ растягивания</string>
-			<key>key</key>
-			<string>resizeMode</string>
-			<key>default</key>
-			<string>overlay</string>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>validTitles</key>
-			<array>
-				<string>Наложение (без правки сетки, виджеты целы)</string>
-				<string>Сетка iOS (экспериментально)</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<string>overlay</string>
-				<string>grid</string>
-			</array>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Тема иконок</string>
-			<key>footerText</key>
-			<string>Авто: тёмные иконки при тёмной теме iOS, светлые при светлой. После смены нажми «Применить».</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>label</key>
-			<string>Тема</string>
 			<key>key</key>
 			<string>style</string>
+			<key>label</key>
+			<string>Тема</string>
 			<key>default</key>
 			<string>auto</string>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
 			<key>detail</key>
 			<string>PSListItemsController</string>
 			<key>validTitles</key>
 			<array>
-				<string>Авто (как в системе)</string>
+				<string>Авто</string>
 				<string>Светлая</string>
 				<string>Тёмная</string>
 			</array>
@@ -127,38 +69,20 @@
 				<string>light</string>
 				<string>dark</string>
 			</array>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Иконки</string>
+			<string>Масштаб иконки</string>
+			<key>footerText</key>
+			<string>Пока только для обычных иконок и папок 1×1.</string>
 		</dict>
 		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>Перекрашивать иконки</string>
-			<key>key</key>
-			<string>restyleOthers</string>
-			<key>default</key>
-			<true/>
 			<key>defaults</key>
 			<string>com.coloros.icons</string>
 			<key>PostNotification</key>
 			<string>com.coloros.icons/reload</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>label</key>
-			<string>Размер иконки</string>
-			<key>footerText</key>
-			<string>Меняет размер всех иконок и папок на экране (сетка подстроится). После изменения нажми «Применить».</string>
-		</dict>
-		<dict>
 			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>key</key>
@@ -166,23 +90,23 @@
 			<key>default</key>
 			<real>1.0</real>
 			<key>min</key>
-			<real>0.7</real>
+			<real>0.6</real>
 			<key>max</key>
-			<real>1.3</real>
+			<real>1.4</real>
 			<key>showValue</key>
 			<true/>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>Размер значка внутри плитки (для перекрашенных)</string>
+			<string>Масштаб глифа</string>
 		</dict>
 		<dict>
+			<key>defaults</key>
+			<string>com.coloros.icons</string>
+			<key>PostNotification</key>
+			<string>com.coloros.icons/reload</string>
 			<key>cell</key>
 			<string>PSSliderCell</string>
 			<key>key</key>
@@ -190,27 +114,23 @@
 			<key>default</key>
 			<real>1.0</real>
 			<key>min</key>
-			<real>0.6</real>
+			<real>0.5</real>
 			<key>max</key>
-			<real>1.2</real>
+			<real>1.4</real>
 			<key>showValue</key>
 			<true/>
-			<key>defaults</key>
-			<string>com.coloros.icons</string>
-			<key>PostNotification</key>
-			<string>com.coloros.icons/reload</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Если после включения размеров SpringBoard упал, твик сам отключает эту функцию. Нажми, чтобы включить снова, затем примени респринг.</string>
+			<key>label</key>
+			<string>Защита от падений</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSTitleValueCell</string>
 			<key>label</key>
-			<string>Состояние размеров</string>
+			<string>Статус</string>
 			<key>get</key>
 			<string>guardStatus:</string>
 		</dict>
@@ -218,7 +138,7 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>Сбросить защиту от вылетов</string>
+			<string>Сбросить защиту</string>
 			<key>action</key>
 			<string>resetGuard</string>
 		</dict>
@@ -228,7 +148,7 @@
 			<key>label</key>
 			<string>Диагностика</string>
 			<key>footerText</key>
-			<string>Воспроизведи ошибку на домашнем экране, потом нажми «Собрать отчёт» и пришли файл ColorOSIcons-report.txt из Файлы → Загрузки (также лежит в /var/mobile/Library/ColorOSIcons/report.txt).</string>
+			<string>Отчёт: Файлы → Загрузки → ColorOSIcons-report.txt</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -249,6 +169,8 @@
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
+			<key>label</key>
+			<string></string>
 		</dict>
 		<dict>
 			<key>cell</key>
