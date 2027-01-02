@@ -1,4 +1,4 @@
-// ColorOSIcons 0.12.1 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.13.0 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.12.1"
+#define COI_VERSION "0.13.0"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -21,6 +21,7 @@ typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index =
 @end
 @interface SBFolderIcon : NSObject @end
 @interface SBFolder : NSObject @end
+@interface SBIconListView : UIView @end
 @interface SBPlaceholderIcon : NSObject
 - (instancetype)_initWithNodeIdentifier:(id)identifier icons:(id)icons;
 - (NSString *)nodeIdentifier;
@@ -49,6 +50,7 @@ typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index =
 + (id)defaultWorkspace;
 - (BOOL)openApplicationWithBundleID:(NSString *)bid;
 - (void)markIconStateDirty;
+- (void)iconManager:(id)manager launchIcon:(id)icon location:(id)location animated:(BOOL)animated completionHandler:(id)completion;
 - (void)saveIconStateIfNeeded;
 - (void)setIconsNeedLayout;
 - (void)layoutIconsIfNeeded;
@@ -226,18 +228,32 @@ static SBHIconGridSizeClassSizes Patch(SBHIconGridSizeClassSizes z) {
 // only pages that already accept small widgets
 static NSUInteger Allow(NSUInteger m) { return (m & 2) ? (m | 0x30) : m; }
 
+static BOOL IsLibrary(id o) { return o && [NSStringFromClass([o class]) containsString:@"Library"]; }
+static SBHIconGridSizeClassSizes Ones(void) {
+    SBHIconGridSizeClassSizes z;
+    for (int i = 0; i < 5; i++) z.s[i] = (SBHIconGridSize){1, 1};
+    return z;
+}
+
+%group LibraryView
+%hook SBIconListView
+- (SBIconImageInfo)iconImageInfoForGridSizeClass:(NSUInteger)cls { return IsLibrary(self) ? %orig(0) : %orig; }
+%end
+%end
+
 %group Grid
 %hook SBIconListModel
+- (SBHIconGridSize)gridSizeForGridSizeClass:(NSUInteger)c { return IsLibrary(Obj(self, @"folder")) ? (SBHIconGridSize){1, 1} : %orig; }
 - (id)initWithFolder:(id)f gridSize:(SBHIconGridSize)g gridSizeClassSizes:(SBHIconGridSizeClassSizes)z { return %orig(f, g, Patch(z)); }
 - (id)initWithUniqueIdentifier:(id)u folder:(id)f gridSize:(SBHIconGridSize)g gridSizeClassSizes:(SBHIconGridSizeClassSizes)z { return %orig(u, f, g, Patch(z)); }
-- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return Patch(%orig); }
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return IsLibrary(Obj(self, @"folder")) ? Ones() : Patch(%orig); }
 - (NSUInteger)allowedGridSizeClasses { return Allow(%orig); }
 - (void)setAllowedGridSizeClasses:(NSUInteger)m { %orig(Allow(m)); }
 %end
 %hook SBFolder
 - (id)initWithDisplayName:(id)n maxListCount:(NSUInteger)c listGridSize:(SBHIconGridSize)g iconGridSizeClassSizes:(SBHIconGridSizeClassSizes)z { return %orig(n, c, g, Patch(z)); }
 - (id)initWithUniqueIdentifier:(id)u displayName:(id)n maxListCount:(NSUInteger)c listGridSize:(SBHIconGridSize)g iconGridSizeClassSizes:(SBHIconGridSizeClassSizes)z { return %orig(u, n, c, g, Patch(z)); }
-- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return Patch(%orig); }
+- (SBHIconGridSizeClassSizes)iconGridSizeClassSizes { return IsLibrary(self) ? Ones() : Patch(%orig); }
 - (NSUInteger)listAllowedGridSizeClasses { return Allow(%orig); }
 %end
 %hook SBApplicationIcon
@@ -590,7 +606,7 @@ static void Morph(UIView *v, CGSize from) {
 static void ApplyTile(UIView *iv) {
     id icon = Obj(iv, @"icon");
     int shape = IsResizable(icon) ? ShapeForClass([(SBIcon *)icon gridSizeClass]) : 1;
-    if (shape == 1 || !gResize || gGuardTripped) {
+    if (shape == 1 || !gResize || gGuardTripped || IsLibrary(iv.superview)) {
         ClearTile(iv);
         UIView *img = Ivar_(iv, "_iconImageView");
         if (icon && icon == gAnimIcon && img) { gAnimIcon = nil; Morph(img, gAnimFrom); }
@@ -645,13 +661,28 @@ static NSArray *WidgetCells(SBIconListModel *m) {
 }
 
 // Every icon still has a cell and every widget is where it was.
-static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets) {
+static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets, NSArray *before) {
+    // iOS moves an overflowing icon to another page: then every icon left here "fits"
+    for (id i in before) if ([[m icons] indexOfObjectIdenticalTo:i] == NSNotFound) return NO;
     for (id i in [m icons]) if ([m gridCellIndexForIcon:i gridCellInfoOptions:0] == NSNotFound) return NO;
     return [WidgetCells(m) isEqualToArray:widgets];
 }
 
 // Changes the real page, lets other icons move, and puts everything back if that is impossible.
-// (0.12.1 tried it on a copy of the page first and refused even with a free cell.)
+// (0.13.0 tried it on a copy of the page first and refused even with a free cell.)
+// Brings evicted icons home: take them off the other pages, then restore this page's order.
+static void PutBack(SBIconListModel *m, NSArray *order) {
+    for (id other in Obj(Obj(m, @"folder"), @"lists")) {
+        if (other == m) continue;
+        for (id i in order)
+            if ([[(SBIconListModel *)other icons] indexOfObjectIdenticalTo:i] != NSNotFound) {
+                Diag([NSString stringWithFormat:@"EVICTED %@ brought back", KeyFor(i)]);
+                [(SBIconListModel *)other removeIcon:i];
+            }
+    }
+    if ([m respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) [m setIcons:order gridCellInfoOptions:0];
+}
+
 static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
     NSArray *order = [[m icons] copy];
     NSUInteger old = [icon gridSizeClass], used = 0;
@@ -663,7 +694,7 @@ static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
     }
     NSArray *widgets = WidgetCells(m);
     id res = [m changeGridSizeClassOfContainedIcon:icon toGridSizeClass:cls gridCellInfoOptions:0];
-    if ([icon gridSizeClass] == cls && AllPlaced(m, widgets)) return YES;
+    if ([icon gridSizeClass] == cls && AllPlaced(m, widgets, order)) return YES;
     Diag([NSString stringWithFormat:@"FIT retry class=%lu now=%lu result=%d need=%lu cap=%lu", (unsigned long)cls,
           (unsigned long)[icon gridSizeClass], res != nil, (unsigned long)need, (unsigned long)cap]);
     // still the wrong layout: try the icon at earlier places in the order, so that others move after it
@@ -673,12 +704,12 @@ static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
             NSMutableArray *a = [order mutableCopy];
             [a removeObjectAtIndex:at];
             [a insertObject:icon atIndex:(NSUInteger)k];
-            [m setIcons:a gridCellInfoOptions:0];
-            if (AllPlaced(m, widgets)) return YES;
+            PutBack(m, a);
+            if (AllPlaced(m, widgets, order)) return YES;
         }
     }
     [m changeGridSizeClassOfContainedIcon:icon toGridSizeClass:old gridCellInfoOptions:0];
-    if ([m respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) [m setIcons:order gridCellInfoOptions:0];
+    PutBack(m, order);
     Diag(@"NOFIT no arrangement found");
     return NO;
 }
@@ -846,10 +877,19 @@ static void ApplyHandle(UIView *iv) {
 
 static BOOL gStretchedZoom = NO;   // the last tapped folder is a stretched one
 
-// The system's own switch for one scale on both axes; only stretched folders need it.
 %group FolderZoom
 %hook SBFolderIconZoomAnimator
-- (BOOL)_forceSquareZoomDimension { return gStretchedZoom ? YES : %orig; }
+- (CGPoint)_targetIconScaleForZoomFraction:(double)f {
+    CGPoint r = %orig;
+    if (gStretchedZoom && (f <= 0.001 || f >= 0.999))
+        Diag([NSString stringWithFormat:@"ZOOM fraction=%.0f scale=%@", f, NSStringFromCGPoint(r)]);
+    return r;
+}
+- (CGRect)_zoomedFrame {
+    CGRect r = %orig;
+    if (gStretchedZoom) Diag([NSString stringWithFormat:@"ZOOM frame=%@", NSStringFromCGRect(r)]);
+    return r;
+}
 %end
 %end
 
@@ -919,7 +959,7 @@ static void RestoreSpacers(void) {
             if (sp) [icons insertObject:sp atIndex:MIN(n.unsignedIntegerValue, icons.count)];
         }
         [model setIcons:icons gridCellInfoOptions:0];
-        if (!AllPlaced(model, widgets)) [model setIcons:order gridCellInfoOptions:0];
+        if (!AllPlaced(model, widgets, order)) PutBack(model, order);
         Relayout(lv);
     }
 }
@@ -939,8 +979,8 @@ static void AddSpacer(UIWindow *win) {
             id sp = NewSpacer();
             BOOL added = sp && [model addIcon:sp gridCellInfoOptions:0 mutationOptions:0];
             Diag([NSString stringWithFormat:@"SPACER add=%d", added]);
-            if (!added || !AllPlaced(model, widgets)) {
-                if (added && [model respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) [model setIcons:order gridCellInfoOptions:0];
+            if (!added || !AllPlaced(model, widgets, order)) {
+                if (added) PutBack(model, order);
                 Toast(win, @"Нет места");
             }
             Relayout(lv);
@@ -1021,6 +1061,16 @@ static void ApplySpacer(UIView *iv) {
             if (![ids[i] length] || !CGRectContainsPoint([rects[i] CGRectValue], gTouch)) continue;
             Diag([NSString stringWithFormat:@"QUICKLAUNCH %@", ids[i]]);
             NSString *bid = ids[i];
+            Class ctlClass = NSClassFromString(@"SBIconController");
+            id ctl = [ctlClass respondsToSelector:@selector(sharedInstance)] ? [ctlClass sharedInstance] : nil;
+            if ([ctl respondsToSelector:@selector(iconManager:launchIcon:location:animated:completionHandler:)]) {
+                for (id app in FolderIcons(Obj(iv, @"icon")))
+                    if ([KeyFor(app) isEqualToString:bid]) {
+                        [ctl iconManager:self launchIcon:app location:StringFrom(iv, @"location") ?: @"SBIconLocationRoot"
+                                animated:YES completionHandler:nil];
+                        return;
+                    }
+            }
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
                 [[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace] openApplicationWithBundleID:bid];
             });
@@ -1134,10 +1184,29 @@ static void ApplySpacer(UIView *iv) {
 
 static COIPanel *gPanel = nil;
 
+@interface COICellButton : UIButton @end
+@implementation COICellButton
+- (void)add { AddSpacer(self.window); }
+@end
+static COICellButton *gCellButton = nil;
+
 static void ShowPanel(UIViewController *vc, BOOL show) {
     BOOL wasShown = gPanel != nil;
     [gPanel removeFromSuperview];
     gPanel = nil;
+    [gCellButton removeFromSuperview];
+    gCellButton = nil;
+    if (show && gFreeCells && !gGuardTripped && vc.view.window) {
+        UIWindow *w = vc.view.window;
+        gCellButton = [COICellButton buttonWithType:UIButtonTypeCustom];
+        gCellButton.frame = CGRectMake(w.bounds.size.width / 2 - 80, MAX(w.safeAreaInsets.top - 32, 14), 160, 30);
+        gCellButton.backgroundColor = [UIColor colorWithWhite:1 alpha:0.35];
+        gCellButton.layer.cornerRadius = 15;
+        gCellButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+        [gCellButton setTitle:@"+ Пустая ячейка" forState:UIControlStateNormal];
+        [gCellButton addTarget:gCellButton action:@selector(add) forControlEvents:UIControlEventTouchUpInside];
+        [w addSubview:gCellButton];
+    }
     if (!show) {
         if (wasShown) { LoadPrefs(); RefreshAll(); }   // drop changes that were not applied
         return;
@@ -1323,7 +1392,9 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
         else Diag(@"grid hooks not installed");
         if (Has(NSClassFromString(@"SBIconView"), @"touchesBegan:withEvent:")) { %init(Touch); }
         if (Has(NSClassFromString(@"SBHIconManager"), @"iconTapped:")) { %init(Taps); }
-        if (grid && Has(NSClassFromString(@"SBFolderIconZoomAnimator"), @"_forceSquareZoomDimension")) { %init(FolderZoom); }
+        if (grid && Has(NSClassFromString(@"SBFolderIconZoomAnimator"), @"_targetIconScaleForZoomFraction:")
+            && Has(NSClassFromString(@"SBFolderIconZoomAnimator"), @"_zoomedFrame")) { %init(FolderZoom); }
+        if (grid && Has(NSClassFromString(@"SBIconListView"), @"iconImageInfoForGridSizeClass:")) { %init(LibraryView); }
         Class holder = NSClassFromString(@"SBPlaceholderIcon");
         if (!Has(holder, @"_initWithNodeIdentifier:icons:") || !Has(holder, @"nodeIdentifier")) gFreeCells = NO;
         for (int k = 0; grid && k < 2; k++)
