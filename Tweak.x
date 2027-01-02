@@ -1,4 +1,4 @@
-// ColorOSIcons 0.12.0 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.12.1 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.12.0"
+#define COI_VERSION "0.12.1"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -651,7 +651,7 @@ static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets) {
 }
 
 // Changes the real page, lets other icons move, and puts everything back if that is impossible.
-// (0.12.0 tried it on a copy of the page first and refused even with a free cell.)
+// (0.12.1 tried it on a copy of the page first and refused even with a free cell.)
 static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
     NSArray *order = [[m icons] copy];
     NSUInteger old = [icon gridSizeClass], used = 0;
@@ -842,31 +842,14 @@ static void ApplyHandle(UIView *iv) {
     [iv bringSubviewToFront:h];
 }
 
-#pragma mark - square zoom source for stretched folders
+#pragma mark - folder zoom
 
-static BOOL SquareSource(UIView *iv, CGRect *r) {
-    if (!gResize || gGuardTripped) return NO;
-    id icon = Obj(iv, @"icon");
-    if (!IsFolder(icon)) return NO;
-    int shape = ShapeForClass([(SBIcon *)icon gridSizeClass]);
-    if (shape == 1) return NO;
-    CGFloat a = gIconSide;
-    *r = CGRectMake((iv.bounds.size.width - a) / 2, ShapeSize(shape).height - a, a, a);
-    return YES;
-}
+static BOOL gStretchedZoom = NO;   // the last tapped folder is a stretched one
 
+// The system's own switch for one scale on both axes; only stretched folders need it.
 %group FolderZoom
-%hook SBIconView
-- (CGRect)_frameForImageView { CGRect r; return SquareSource((UIView *)self, &r) ? r : %orig; }
-- (CGRect)_frameForVisibleImage { CGRect r; return SquareSource((UIView *)self, &r) ? r : %orig; }
-- (CGRect)iconImageFrame { CGRect r; return SquareSource((UIView *)self, &r) ? r : %orig; }
-- (CGSize)iconImageVisibleSize { CGRect r; return SquareSource((UIView *)self, &r) ? r.size : %orig; }
-- (SBIconImageInfo)iconImageInfo {
-    SBIconImageInfo info = %orig;
-    CGRect r;
-    if (SquareSource((UIView *)self, &r)) info.size = r.size;
-    return info;
-}
+%hook SBFolderIconZoomAnimator
+- (BOOL)_forceSquareZoomDimension { return gStretchedZoom ? YES : %orig; }
 %end
 %end
 
@@ -943,6 +926,7 @@ static void RestoreSpacers(void) {
 
 static void AddSpacer(UIWindow *win) {
     STEP("addSpacer");
+    Diag([NSString stringWithFormat:@"SPACER tap pages=%lu", (unsigned long)PageViews().count]);
     for (UIView *lv in PageViews()) {
         CGFloat mid = CGRectGetMidX([lv convertRect:lv.bounds toView:win]);
         if (mid < 0 || mid > win.bounds.size.width) continue;   // only the page on screen
@@ -1029,6 +1013,8 @@ static void ApplySpacer(UIView *iv) {
     STEP("iconTapped");
     UIView *iv = iconView;
     if ([iv isKindOfClass:[UIView class]] && IsSpacer(Obj(iv, @"icon"))) return;   // nothing to open
+    if ([iv isKindOfClass:[UIView class]] && IsFolder(Obj(iv, @"icon")))
+        gStretchedZoom = gResize && ShapeForClass([(SBIcon *)Obj(iv, @"icon") gridSizeClass]) != 1;
     if (gQuickLaunch && !gEditing && [iv isKindOfClass:[UIView class]] && objc_getAssociatedObject(iv, kTileKey) && IsFolder(Obj(iv, @"icon"))) {
         NSArray *rects = objc_getAssociatedObject(iv, kRectsKey), *ids = objc_getAssociatedObject(iv, kIdsKey);
         for (NSUInteger i = 0; i < rects.count && i < ids.count; i++) {
@@ -1167,8 +1153,8 @@ static void BuildReport(void) {
     dispatch_sync(gDiagQ, ^{ DiagFlushLocked(); });
     NSMutableString *o = [NSMutableString stringWithFormat:@"##### ColorOSIcons report %s #####\n%@\niOS %@\n",
         COI_VERSION, [NSDate date], [UIDevice currentDevice].systemVersion];
-    [o appendFormat:@"enabled=%d iconScale=%.2f hideBadges=%d hideLabels app=%d widget=%d folder=%d panel=%d guardTripped=%d\n",
-        gEnabled, gIconScale, gHideBadges, gHideApp, gHideWidget, gHideFolder, gQuickPanel, gGuardTripped];
+    [o appendFormat:@"enabled=%d iconScale=%.2f hideBadges=%d hideLabels app=%d widget=%d folder=%d panel=%d freeCells=%d guardTripped=%d\n",
+        gEnabled, gIconScale, gHideBadges, gHideApp, gHideWidget, gHideFolder, gQuickPanel, gFreeCells, gGuardTripped];
     [o appendFormat:@"badgesHidden=%lu layoutScale=%.2f\n", (unsigned long)gBadgeKills, gLayoutScale];
     @synchronized (gSizes) {
         [o appendFormat:@"layout sizes:\n%@\n", [gSizes.allObjects componentsJoinedByString:@"\n"]];
@@ -1337,9 +1323,7 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
         else Diag(@"grid hooks not installed");
         if (Has(NSClassFromString(@"SBIconView"), @"touchesBegan:withEvent:")) { %init(Touch); }
         if (Has(NSClassFromString(@"SBHIconManager"), @"iconTapped:")) { %init(Taps); }
-        Class view = NSClassFromString(@"SBIconView");
-        if (grid && Has(view, @"_frameForImageView") && Has(view, @"_frameForVisibleImage") && Has(view, @"iconImageFrame")
-            && Has(view, @"iconImageVisibleSize") && Has(view, @"iconImageInfo")) { %init(FolderZoom); }
+        if (grid && Has(NSClassFromString(@"SBFolderIconZoomAnimator"), @"_forceSquareZoomDimension")) { %init(FolderZoom); }
         Class holder = NSClassFromString(@"SBPlaceholderIcon");
         if (!Has(holder, @"_initWithNodeIdentifier:icons:") || !Has(holder, @"nodeIdentifier")) gFreeCells = NO;
         for (int k = 0; grid && k < 2; k++)
