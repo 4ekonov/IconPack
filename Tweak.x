@@ -1,4 +1,4 @@
-// ColorOSIcons 0.11.4 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.12.0 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.11.4"
+#define COI_VERSION "0.12.0"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -21,6 +21,10 @@ typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index =
 @end
 @interface SBFolderIcon : NSObject @end
 @interface SBFolder : NSObject @end
+@interface SBPlaceholderIcon : NSObject
+- (instancetype)_initWithNodeIdentifier:(id)identifier icons:(id)icons;
+- (NSString *)nodeIdentifier;
+@end
 @interface SBIconBadgeView : UIView @end
 @interface SBIconListGridLayoutConfiguration : NSObject
 - (SBIconImageInfo)iconImageInfo;
@@ -37,6 +41,7 @@ typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index =
 - (id)changeGridSizeClassOfContainedIcon:(id)icon toGridSizeClass:(NSUInteger)c gridCellInfoOptions:(NSUInteger)o;
 - (NSUInteger)gridCellIndexForIcon:(id)icon gridCellInfoOptions:(NSUInteger)o;
 - (NSUInteger)allowedGridSizeClasses;
+- (void)removeIcon:(id)icon;
 - (void)setIcons:(NSArray *)icons gridCellInfoOptions:(NSUInteger)o;
 @end
 @interface NSObject (COIPrivate)
@@ -56,7 +61,7 @@ static NSString *const kReportCopy = @"/var/mobile/Media/Downloads/ColorOSIcons-
 static NSString *const kSuite = @"com.coloros.icons";
 
 // ---------- state (declared first: -Werror, use-before-declare) ----------
-static BOOL gEnabled = YES, gGuardTripped = NO, gResize = YES, gQuickLaunch = YES, gEditing = NO;
+static BOOL gEnabled = YES, gGuardTripped = NO, gResize = YES, gFreeCells = NO, gQuickLaunch = YES, gEditing = NO;
 static CGFloat gPx = 95.33, gPy = 105.0, gIconSide = 64.0;
 static CGPoint gTouch;
 static __weak id gAnimIcon = nil;   // the icon whose size has just changed
@@ -121,6 +126,7 @@ static void LoadPrefs(void) {
     gQuickPanel = (v = [d objectForKey:@"quickPanel"])       ? [v boolValue] : YES;
     gIconScale  = (v = [d objectForKey:@"iconScale"])        ? [v doubleValue] : 1.0;
     gResize      = (v = [d objectForKey:@"resizeEnabled"])     ? [v boolValue] : YES;
+    gFreeCells   = [d boolForKey:@"freeCells"];
     gQuickLaunch = (v = [d objectForKey:@"folderQuickLaunch"]) ? [v boolValue] : YES;
     if (gIconScale < 0.6 || gIconScale > 1.4) gIconScale = 1.0;
 }
@@ -156,6 +162,7 @@ static id Ivar_(id o, const char *name) {
 
 static void ApplyTile(UIView *iv);
 static void ApplyHandle(UIView *iv);
+static void ApplySpacer(UIView *iv);
 static void ApplyLabel(UIView *iconView) {
     id icon = Obj(iconView, @"icon");
     if (!icon) return;
@@ -191,7 +198,7 @@ static void RefreshAll(void) {
 
 %group Labels
 %hook SBIconView
-- (void)layoutSubviews { %orig; STEP("iconView"); ApplyLabel((UIView *)self); ApplyTile((UIView *)self); ApplyHandle((UIView *)self); }
+- (void)layoutSubviews { %orig; STEP("iconView"); ApplyLabel((UIView *)self); ApplyTile((UIView *)self); ApplySpacer((UIView *)self); ApplyHandle((UIView *)self); }
 - (void)didMoveToWindow { %orig; [(UIView *)self setNeedsLayout]; }
 %end
 %end
@@ -442,14 +449,17 @@ static void Probe(void) {
     for (unsigned i = 0; i < total; i++) {
         NSString *n = @(class_getName(all[i]));
         BOOL holder = [n hasPrefix:@"SB"] && [n containsString:@"Placeholder"] && [n containsString:@"Icon"];
-        if (!holder && ![n isEqualToString:@"SBIconListModel"]) continue;
+        BOOL launch = [@[@"SBHIconManager", @"SBIconController", @"SBUIController", @"SBIconView", @"SBApplicationIcon"] containsObject:n]
+            || ([n hasPrefix:@"SB"] && [n containsString:@"ZoomAnimator"]);
+        if (!holder && !launch && ![n isEqualToString:@"SBIconListModel"]) continue;
         [o appendFormat:@"[%@] : %s\n", n, class_getName(class_getSuperclass(all[i]))];
         unsigned cnt = 0;
         Method *ms = class_copyMethodList(all[i], &cnt);
         for (unsigned k = 0; k < cnt; k++) {
             NSString *sel = NSStringFromSelector(method_getName(ms[k]));
             NSString *low = sel.lowercaseString;
-            if (holder || [low containsString:@"placeholder"] || [low containsString:@"fixed"] || [low containsString:@"compact"])
+            if (holder || [low containsString:@"placeholder"] || [low containsString:@"fixed"] || [low containsString:@"compact"]
+                || (launch && ([low containsString:@"launch"] || [low containsString:@"activat"] || [low containsString:@"zoom"])))
                 [o appendFormat:@"  %@  %s\n", sel, method_getTypeEncoding(ms[k])];
         }
         free(ms);
@@ -641,7 +651,7 @@ static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets) {
 }
 
 // Changes the real page, lets other icons move, and puts everything back if that is impossible.
-// (0.11.4 tried it on a copy of the page first and refused even with a free cell.)
+// (0.12.0 tried it on a copy of the page first and refused even with a free cell.)
 static BOOL ChangeOnPage(SBIconListModel *m, SBIcon *icon, NSUInteger cls) {
     NSArray *order = [[m icons] copy];
     NSUInteger old = [icon gridSizeClass], used = 0;
@@ -832,6 +842,170 @@ static void ApplyHandle(UIView *iv) {
     [iv bringSubviewToFront:h];
 }
 
+#pragma mark - square zoom source for stretched folders
+
+static BOOL SquareSource(UIView *iv, CGRect *r) {
+    if (!gResize || gGuardTripped) return NO;
+    id icon = Obj(iv, @"icon");
+    if (!IsFolder(icon)) return NO;
+    int shape = ShapeForClass([(SBIcon *)icon gridSizeClass]);
+    if (shape == 1) return NO;
+    CGFloat a = gIconSide;
+    *r = CGRectMake((iv.bounds.size.width - a) / 2, ShapeSize(shape).height - a, a, a);
+    return YES;
+}
+
+%group FolderZoom
+%hook SBIconView
+- (CGRect)_frameForImageView { CGRect r; return SquareSource((UIView *)self, &r) ? r : %orig; }
+- (CGRect)_frameForVisibleImage { CGRect r; return SquareSource((UIView *)self, &r) ? r : %orig; }
+- (CGRect)iconImageFrame { CGRect r; return SquareSource((UIView *)self, &r) ? r : %orig; }
+- (CGSize)iconImageVisibleSize { CGRect r; return SquareSource((UIView *)self, &r) ? r.size : %orig; }
+- (SBIconImageInfo)iconImageInfo {
+    SBIconImageInfo info = %orig;
+    CGRect r;
+    if (SquareSource((UIView *)self, &r)) info.size = r.size;
+    return info;
+}
+%end
+%end
+
+#pragma mark - empty cells (beta): invisible placeholder icons that are dragged like any icon
+
+static NSString *const kSpacer = @"coi.spacer.";
+
+static BOOL IsSpacer(id icon) {
+    return [icon isKindOfClass:NSClassFromString(@"SBPlaceholderIcon")]
+        && [[(SBPlaceholderIcon *)icon nodeIdentifier] hasPrefix:kSpacer];
+}
+
+static id NewSpacer(void) {
+    NSString *ident = [kSpacer stringByAppendingString:[NSUUID UUID].UUIDString];
+    return [[NSClassFromString(@"SBPlaceholderIcon") alloc] _initWithNodeIdentifier:ident icons:@[]];
+}
+
+static NSArray *PageViews(void) {
+    NSMutableArray *all = [NSMutableArray array], *pages = [NSMutableArray array];
+    for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *w in ((UIWindowScene *)sc).windows) Walk(w, NSClassFromString(@"SBIconListView"), all);
+    }
+    for (UIView *lv in all)
+        if ([NSStringFromClass([lv class]) isEqualToString:@"SBIconListView"]
+            && ([(SBIconListModel *)Obj(lv, @"model") allowedGridSizeClasses] & 2)) [pages addObject:lv];
+    return pages;
+}
+
+static void Relayout(UIView *list) {
+    if ([list respondsToSelector:@selector(setIconsNeedLayout)]) [(NSObject *)list setIconsNeedLayout];
+    if ([list respondsToSelector:@selector(layoutIconsIfNeeded)]) [(NSObject *)list layoutIconsIfNeeded];
+    RefreshAll();
+}
+
+// Remember where the empty cells are: page id -> positions in the page's icon order.
+static void SaveSpacers(void) {
+    NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:kSuite];
+    NSMutableDictionary *m = [([d dictionaryForKey:@"spacers"] ?: @{}) mutableCopy];
+    for (UIView *lv in PageViews()) {
+        SBIconListModel *model = Obj(lv, @"model");
+        NSString *page = StringFrom(model, @"uniqueIdentifier");
+        if (!page) continue;
+        NSMutableArray *at = [NSMutableArray array];
+        NSArray *icons = [model icons];
+        for (NSUInteger i = 0; i < icons.count; i++) if (IsSpacer(icons[i])) [at addObject:@(i)];
+        m[page] = at.count ? at : nil;
+    }
+    [d setObject:m forKey:@"spacers"];
+}
+
+static void RestoreSpacers(void) {
+    if (!gFreeCells || gGuardTripped) return;
+    STEP("restoreSpacers");
+    NSDictionary *m = [[[NSUserDefaults alloc] initWithSuiteName:kSuite] dictionaryForKey:@"spacers"];
+    for (UIView *lv in PageViews()) {
+        SBIconListModel *model = Obj(lv, @"model");
+        NSString *page = StringFrom(model, @"uniqueIdentifier");
+        NSArray *at = page ? m[page] : nil;
+        NSMutableArray *icons = [[model icons] mutableCopy];
+        BOOL present = NO;
+        for (id i in icons) present = present || IsSpacer(i);
+        if (!at.count || present || ![model respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) continue;
+        NSArray *order = [icons copy], *widgets = WidgetCells(model);
+        for (NSNumber *n in at) {
+            id sp = NewSpacer();
+            if (sp) [icons insertObject:sp atIndex:MIN(n.unsignedIntegerValue, icons.count)];
+        }
+        [model setIcons:icons gridCellInfoOptions:0];
+        if (!AllPlaced(model, widgets)) [model setIcons:order gridCellInfoOptions:0];
+        Relayout(lv);
+    }
+}
+
+static void AddSpacer(UIWindow *win) {
+    STEP("addSpacer");
+    for (UIView *lv in PageViews()) {
+        CGFloat mid = CGRectGetMidX([lv convertRect:lv.bounds toView:win]);
+        if (mid < 0 || mid > win.bounds.size.width) continue;   // only the page on screen
+        SBIconListModel *model = Obj(lv, @"model");
+        @try {
+            NSArray *order = [[model icons] copy], *widgets = WidgetCells(model);
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if (![fm fileExistsAtPath:Path(@"IconState.backup.plist")])
+                [fm copyItemAtPath:@"/var/mobile/Library/SpringBoard/IconState.plist" toPath:Path(@"IconState.backup.plist") error:nil];
+            id sp = NewSpacer();
+            BOOL added = sp && [model addIcon:sp gridCellInfoOptions:0 mutationOptions:0];
+            Diag([NSString stringWithFormat:@"SPACER add=%d", added]);
+            if (!added || !AllPlaced(model, widgets)) {
+                if (added && [model respondsToSelector:@selector(setIcons:gridCellInfoOptions:)]) [model setIcons:order gridCellInfoOptions:0];
+                Toast(win, @"Нет места");
+            }
+            Relayout(lv);
+        } @catch (NSException *e) {
+            Diag([NSString stringWithFormat:@"ERROR spacer %@: %@", e.name, e.reason]);
+            Toast(win, @"Не получилось");
+        }
+        return;
+    }
+}
+
+static void RemoveSpacers(void) {
+    for (UIView *lv in PageViews()) {
+        SBIconListModel *model = Obj(lv, @"model");
+        if (![model respondsToSelector:@selector(removeIcon:)]) continue;
+        for (id i in [[model icons] copy]) if (IsSpacer(i)) [model removeIcon:i];
+        Relayout(lv);
+    }
+    SaveSpacers();
+}
+
+static const void *kDashKey = &kDashKey;
+
+static void ApplySpacer(UIView *iv) {
+    UIView *dash = objc_getAssociatedObject(iv, kDashKey);
+    UIView *native = Ivar_(iv, "_iconImageView"), *label = Ivar_(iv, "_labelView");
+    if (!IsSpacer(Obj(iv, @"icon"))) {
+        if (!dash) return;   // the view was never a spacer
+        [dash removeFromSuperview];
+        objc_setAssociatedObject(iv, kDashKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        native.alpha = 1;
+        label.alpha = 1;
+        return;
+    }
+    native.alpha = 0;
+    label.alpha = 0;
+    if (!dash) {
+        dash = [[UIView alloc] initWithFrame:CGRectZero];
+        dash.userInteractionEnabled = NO;
+        dash.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.6].CGColor;
+        dash.layer.borderWidth = 1.5;
+        dash.layer.cornerRadius = 14;
+        objc_setAssociatedObject(iv, kDashKey, dash, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        [iv addSubview:dash];
+    }
+    dash.frame = CGRectMake((iv.bounds.size.width - gIconSide) / 2, 0, gIconSide, gIconSide);
+    dash.hidden = !gEditing;
+}
+
 #pragma mark - launch from a stretched folder
 
 %group Touch
@@ -854,6 +1028,7 @@ static void ApplyHandle(UIView *iv) {
 - (void)iconTapped:(id)iconView {
     STEP("iconTapped");
     UIView *iv = iconView;
+    if ([iv isKindOfClass:[UIView class]] && IsSpacer(Obj(iv, @"icon"))) return;   // nothing to open
     if (gQuickLaunch && !gEditing && [iv isKindOfClass:[UIView class]] && objc_getAssociatedObject(iv, kTileKey) && IsFolder(Obj(iv, @"icon"))) {
         NSArray *rects = objc_getAssociatedObject(iv, kRectsKey), *ids = objc_getAssociatedObject(iv, kIdsKey);
         for (NSUInteger i = 0; i < rects.count && i < ids.count; i++) {
@@ -926,9 +1101,22 @@ static void ApplyHandle(UIView *iv) {
     apply.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
     [apply addTarget:self action:@selector(apply) forControlEvents:UIControlEventTouchUpInside];
     [_card.contentView addSubview:apply];
+    if (gFreeCells) {
+        NSArray *titles = @[@"+ Пустая ячейка", @"Убрать пустые"];
+        SEL actions[2] = { @selector(addCell), @selector(removeCells) };
+        for (int i = 0; i < 2; i++) {
+            UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+            b.frame = CGRectMake(18 + i * (w - 36) / 2, 140, (w - 36) / 2, 34);
+            [b setTitle:titles[i] forState:UIControlStateNormal];
+            [b addTarget:self action:actions[i] forControlEvents:UIControlEventTouchUpInside];
+            [_card.contentView addSubview:b];
+        }
+    }
     [self showValue];
     return self;
 }
+- (void)addCell { [self setCollapsed:YES]; AddSpacer(self.window); }
+- (void)removeCells { RemoveSpacers(); }
 - (void)showValue { self.value.text = [NSString stringWithFormat:@"%.2f", self.slider.value]; }
 - (void)slide { gIconScale = self.slider.value; [self showValue]; }
 - (void)switchNames { gHideApp = gHideWidget = gHideFolder = self.names.on; RefreshAll(); }
@@ -970,7 +1158,7 @@ static void ShowPanel(UIViewController *vc, BOOL show) {
     }
     UIWindow *win = vc.view.window;
     if (!gQuickPanel || !win) return;
-    gPanel = [[COIPanel alloc] initWithFrame:CGRectMake(10, 0, win.bounds.size.width - 20, 172)];
+    gPanel = [[COIPanel alloc] initWithFrame:CGRectMake(10, 0, win.bounds.size.width - 20, gFreeCells ? 212 : 172)];
     [win addSubview:gPanel];
     [gPanel setCollapsed:YES];
 }
@@ -1005,6 +1193,7 @@ static void BuildReport(void) {
     %orig;
     STEP("setEditing");
     Diag([NSString stringWithFormat:@"EDITING %d", editing]);
+    if (gEditing && !editing && gFreeCells) SaveSpacers();
     gEditing = editing;
     RefreshAll();
     ShowPanel((UIViewController *)self, editing);
@@ -1124,7 +1313,7 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
             uint64_t st = 0;
             notify_get_state(t, &st);
             Diag([NSString stringWithFormat:@"LOCKSTATE %llu", st]);
-            if (st == 0) { Reapply(); SnapshotLater(@"unlock", 1.5); }
+            if (st == 0) { Reapply(); RestoreSpacers(); SnapshotLater(@"unlock", 1.5); }
         });
         SnapshotLater(@"start", 12.0);
 
@@ -1148,8 +1337,13 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
         else Diag(@"grid hooks not installed");
         if (Has(NSClassFromString(@"SBIconView"), @"touchesBegan:withEvent:")) { %init(Touch); }
         if (Has(NSClassFromString(@"SBHIconManager"), @"iconTapped:")) { %init(Taps); }
+        Class view = NSClassFromString(@"SBIconView");
+        if (grid && Has(view, @"_frameForImageView") && Has(view, @"_frameForVisibleImage") && Has(view, @"iconImageFrame")
+            && Has(view, @"iconImageVisibleSize") && Has(view, @"iconImageInfo")) { %init(FolderZoom); }
+        Class holder = NSClassFromString(@"SBPlaceholderIcon");
+        if (!Has(holder, @"_initWithNodeIdentifier:icons:") || !Has(holder, @"nodeIdentifier")) gFreeCells = NO;
         for (int k = 0; grid && k < 2; k++)
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (k ? 12 : 4) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ Reapply(); });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (k ? 12 : 4) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ Reapply(); RestoreSpacers(); });
         if (Has(NSClassFromString(@"SBRootFolderController"), @"setEditing:animated:")) { %init(Editing); }
     }
 }
