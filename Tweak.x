@@ -1,4 +1,4 @@
-// ColorOSIcons 0.13.1 - icon/widget size, hidden labels and badges, edit panel, size probe.
+// ColorOSIcons 0.13.3 - icon/widget size, hidden labels and badges, edit panel, size probe.
 #import <UIKit/UIKit.h>
 #import <notify.h>
 #import <objc/runtime.h>
@@ -8,7 +8,7 @@
 #import <unistd.h>
 #import <dlfcn.h>
 
-#define COI_VERSION "0.13.1"
+#define COI_VERSION "0.13.3"
 
 typedef struct { CGSize size; CGFloat scale; CGFloat continuousCornerRadius; } SBIconImageInfo;
 typedef struct { unsigned short columns, rows; } SBHIconGridSize;
@@ -46,6 +46,9 @@ typedef struct { SBHIconGridSize s[5]; } SBHIconGridSizeClassSizes;   // index =
 + (id)defaultWorkspace;
 - (BOOL)openApplicationWithBundleID:(NSString *)bid;
 - (void)markIconStateDirty;
+- (void)activateApplication:(id)app fromIcon:(id)icon location:(id)location activationSettings:(id)settings actions:(id)actions;
+- (id)_accessibilityFrontMostApplication;
+- (void)setIconGridImageAlpha:(double)alpha;
 - (void)saveIconStateIfNeeded;
 - (void)setIconsNeedLayout;
 - (void)layoutIconsIfNeeded;
@@ -67,6 +70,8 @@ static BOOL gHideBadges = YES, gHideApp = NO, gHideWidget = NO, gHideFolder = NO
 static CGFloat gIconScale = 1.0;      // value shown in the UI
 static CGFloat gLayoutScale = 1.0;    // value the layout was built with; changes only on respring
 static __thread int gInfoDepth = 0;
+static __thread int gLibraryCalc = 0;   // > 0 while an App Library block is being laid out
+static NSUInteger gLibraryFixes = 0;
 static NSMutableSet<NSString *> *gSizes = nil;
 static const char *volatile gStep = "start";
 #define STEP(s) (gStep = (s))
@@ -229,6 +234,47 @@ static SBHIconGridSizeClassSizes Ones(void) {
     for (int i = 0; i < 5; i++) z.s[i] = (SBHIconGridSize){1, 1};
     return z;
 }
+
+%group LibraryCalc
+%hook SBIcon
+- (NSUInteger)gridSizeClass {
+    NSUInteger c = %orig;
+    if (gLibraryCalc > 0 && c) { gLibraryFixes++; return 0; }
+    return c;
+}
+%end
+%hook SBIconListModel
+- (id)gridCellInfoForGridSize:(SBHIconGridSize)size options:(NSUInteger)options {
+    BOOL lib = IsCategory(Obj(self, @"folder"));
+    gLibraryCalc += lib;
+    id r = %orig;
+    gLibraryCalc -= lib;
+    return r;
+}
+- (id)gridCellInfoWithOptions:(NSUInteger)options {
+    BOOL lib = IsCategory(Obj(self, @"folder"));
+    gLibraryCalc += lib;
+    id r = %orig;
+    gLibraryCalc -= lib;
+    return r;
+}
+- (NSUInteger)gridCellIndexForIcon:(id)icon gridCellInfoOptions:(NSUInteger)options {
+    BOOL lib = IsCategory(Obj(self, @"folder"));
+    gLibraryCalc += lib;
+    NSUInteger r = %orig;
+    gLibraryCalc -= lib;
+    return r;
+}
+%end
+%hook SBIconListView
+- (void)layoutSubviews {
+    BOOL lib = IsCategory(self);
+    gLibraryCalc += lib;
+    %orig;
+    gLibraryCalc -= lib;
+}
+%end
+%end
 
 %group LibraryView
 %hook SBIconListView
@@ -542,6 +588,7 @@ static void ClearTile(UIView *iv) {
     objc_setAssociatedObject(iv, kSigKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIView *native = objc_getAssociatedObject(iv, kDimKey);
     native.alpha = 1;
+    if (native && [iv respondsToSelector:@selector(setIconGridImageAlpha:)]) [(NSObject *)iv setIconGridImageAlpha:1];
     objc_setAssociatedObject(iv, kDimKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
@@ -563,9 +610,7 @@ static UIView *MakeTile(id icon, int shape, CGRect frame, NSMutableArray *rects,
         [tile addSubview:v];
         return tile;
     }
-    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterial]];
-    blur.frame = tile.bounds;
-    [tile addSubview:blur];
+    tile.backgroundColor = [UIColor colorWithWhite:0 alpha:0.28];
     int cols = shape == 3 ? 1 : 3, rows = shape == 2 ? 1 : 3;
     CGFloat cw = w / cols, ch = h / rows, m = MIN(cw, ch) * 0.82;
     NSArray *apps = FolderIcons(icon);
@@ -627,6 +672,7 @@ static void ApplyTile(UIView *iv) {
     if (icon == gAnimIcon) { gAnimIcon = nil; Morph(tile, gAnimFrom); }
     UIView *native = Ivar_(iv, "_iconImageView");
     native.alpha = 0;
+    if (IsFolder(icon) && [iv respondsToSelector:@selector(setIconGridImageAlpha:)]) [(NSObject *)iv setIconGridImageAlpha:0];
     objc_setAssociatedObject(iv, kDimKey, native, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     UIView *close = Ivar_(iv, "_closeBox");
     if (close.superview == iv) [iv bringSubviewToFront:close];
@@ -664,7 +710,7 @@ static BOOL AllPlaced(SBIconListModel *m, NSArray *widgets, NSArray *before) {
 }
 
 // Changes the real page, lets other icons move, and puts everything back if that is impossible.
-// (0.13.1 tried it on a copy of the page first and refused even with a free cell.)
+// (0.13.3 tried it on a copy of the page first and refused even with a free cell.)
 // Brings evicted icons home: take them off the other pages, then restore this page's order.
 static void PutBack(SBIconListModel *m, NSArray *order) {
     for (id other in Obj(Obj(m, @"folder"), @"lists")) {
@@ -894,6 +940,31 @@ static BOOL gStretchedZoom = NO;   // the last tapped folder is a stretched one
 
 #pragma mark - launch from a stretched folder
 
+static void OpenByIdentifier(NSString *bid) {
+    // off the main thread: SpringBoard itself has to answer the request
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace] openApplicationWithBundleID:bid];
+    });
+}
+
+// The call SpringBoard uses for a tapped icon, so the app grows from it. NO = not available here.
+static BOOL OpenZooming(id icon, NSString *bid, NSString *location) {
+    Class uic = NSClassFromString(@"SBUIController");
+    id ctl = [uic respondsToSelector:@selector(sharedInstance)] ? [uic sharedInstance] : nil;
+    id app = Obj(icon, @"application");
+    UIApplication *sb = [UIApplication sharedApplication];
+    // without a way to see whether it worked, do not try: a silent failure would leave nothing opening
+    if (!app || ![ctl respondsToSelector:@selector(activateApplication:fromIcon:location:activationSettings:actions:)]
+        || ![sb respondsToSelector:@selector(_accessibilityFrontMostApplication)]) return NO;
+    [ctl activateApplication:app fromIcon:icon location:location activationSettings:nil actions:nil];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        BOOL opened = [(NSObject *)sb _accessibilityFrontMostApplication] != nil;
+        Diag([NSString stringWithFormat:@"ZOOMLAUNCH %@ opened=%d", bid, opened]);
+        if (!opened) OpenByIdentifier(bid);
+    });
+    return YES;
+}
+
 %group Touch
 %hook SBIconView
 // the arc's area reaches outside the icon, so it has to be offered to touches explicitly
@@ -909,6 +980,55 @@ static BOOL gStretchedZoom = NO;   // the last tapped folder is a stretched one
 %end
 %end
 
+static __weak UIView *gVeiled = nil;   // stretched tile whose icons are hidden
+static NSUInteger gVeilTicks = 0;
+static BOOL gSawFolder = NO;
+
+static BOOL FolderOnScreen(UIView *v) {
+    if (v.hidden || v.alpha < 0.01) return NO;
+    if ([NSStringFromClass([v class]) containsString:@"FloatyFolderView"] && v.window
+        && CGRectIntersectsRect([v convertRect:v.bounds toView:nil], v.window.bounds)) return YES;
+    for (UIView *s in v.subviews) if (FolderOnScreen(s)) return YES;
+    return NO;
+}
+
+static void Unveil(void) {
+    UIView *tile = gVeiled;
+    gVeiled = nil;
+    [UIView animateWithDuration:0.22 animations:^{ for (UIView *v in tile.subviews) v.alpha = 1; }];
+}
+
+// Waits for the folder to appear and then to go away.
+static void Watch(UIView *tile) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (!tile || gVeiled != tile) return;
+        BOOL open = NO;
+        for (UIScene *sc in [UIApplication sharedApplication].connectedScenes) {
+            if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+            for (UIWindow *w in ((UIWindowScene *)sc).windows) open = open || FolderOnScreen(w);
+        }
+        gSawFolder = gSawFolder || open;
+        gVeilTicks++;
+        if (!open && (gSawFolder || gVeilTicks > 15)) {
+            Diag([NSString stringWithFormat:@"UNVEIL saw=%d ticks=%lu", gSawFolder, (unsigned long)gVeilTicks]);
+            Unveil();
+            return;
+        }
+        Watch(tile);
+    });
+}
+
+static void Veil(UIView *iv) {
+    UIView *tile = objc_getAssociatedObject(iv, kTileKey);
+    if (!tile) return;
+    if (gVeiled && gVeiled != tile) Unveil();
+    gVeiled = tile;
+    gSawFolder = NO;
+    gVeilTicks = 0;
+    [UIView animateWithDuration:0.08 animations:^{ for (UIView *v in tile.subviews) v.alpha = 0; }];
+    Watch(tile);
+}
+
 %group Taps
 %hook SBHIconManager
 - (void)iconTapped:(id)iconView {
@@ -922,12 +1042,13 @@ static BOOL gStretchedZoom = NO;   // the last tapped folder is a stretched one
             if (![ids[i] length] || !CGRectContainsPoint([rects[i] CGRectValue], gTouch)) continue;
             Diag([NSString stringWithFormat:@"QUICKLAUNCH %@", ids[i]]);
             NSString *bid = ids[i];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                [[NSClassFromString(@"LSApplicationWorkspace") defaultWorkspace] openApplicationWithBundleID:bid];
-            });
+            id target = nil;
+            for (id app in FolderIcons(Obj(iv, @"icon"))) if ([KeyFor(app) isEqualToString:bid]) target = app;
+            if (!target || !OpenZooming(target, bid, StringFrom(iv, @"location") ?: @"SBIconLocationRoot")) OpenByIdentifier(bid);
             return;
         }
     }
+    if (!gEditing && [iv isKindOfClass:[UIView class]] && IsFolder(Obj(iv, @"icon"))) Veil(iv);
     %orig;
 }
 %end
@@ -1043,7 +1164,7 @@ static void BuildReport(void) {
         COI_VERSION, [NSDate date], [UIDevice currentDevice].systemVersion];
     [o appendFormat:@"enabled=%d iconScale=%.2f hideBadges=%d hideLabels app=%d widget=%d folder=%d panel=%d guardTripped=%d\n",
         gEnabled, gIconScale, gHideBadges, gHideApp, gHideWidget, gHideFolder, gQuickPanel, gGuardTripped];
-    [o appendFormat:@"badgesHidden=%lu layoutScale=%.2f\n", (unsigned long)gBadgeKills, gLayoutScale];
+    [o appendFormat:@"badgesHidden=%lu layoutScale=%.2f libraryFixes=%lu\n", (unsigned long)gBadgeKills, gLayoutScale, (unsigned long)gLibraryFixes];
     @synchronized (gSizes) {
         [o appendFormat:@"layout sizes:\n%@\n", [gSizes.allObjects componentsJoinedByString:@"\n"]];
     }
@@ -1213,6 +1334,7 @@ static BOOL Has(Class c, NSString *sel) { return c && [c instancesRespondToSelec
         if (grid && Has(NSClassFromString(@"SBFolderIconZoomAnimator"), @"_targetIconScaleForZoomFraction:")
             && Has(NSClassFromString(@"SBFolderIconZoomAnimator"), @"_zoomedFrame")) { %init(FolderZoom); }
         if (grid && Has(NSClassFromString(@"SBIconListView"), @"iconImageInfoForGridSizeClass:")) { %init(LibraryView); }
+        if (grid && Has(icon, @"gridSizeClass") && Has(model, @"gridCellInfoForGridSize:options:") && Has(model, @"gridCellInfoWithOptions:")) { %init(LibraryCalc); }
         for (int k = 0; grid && k < 2; k++)
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (k ? 12 : 4) * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ Reapply(); });
         if (Has(NSClassFromString(@"SBRootFolderController"), @"setEditing:animated:")) { %init(Editing); }
